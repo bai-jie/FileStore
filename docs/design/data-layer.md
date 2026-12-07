@@ -26,7 +26,7 @@
 ```
 blobs(blob_id, length)
 slices(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
-    索引 (blob_id, tile_idx, seq)
+    索引 (blob_id, tile_idx, seq)、(object_id)
 tile_state(blob_id, tile_idx, version, last_write)   -- 首次写该 tile 时才创建
 objects(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
 replicas(object_id, location_id, expire_at)   -- expire_at 为空表示无有效期
@@ -37,6 +37,7 @@ locations(location_id, name, tags, device_id, limits, ...)
 - `object_offset` 是 object 解压后的偏移；`checksum` 对存储的字节（压缩加密之后）计算，因此不必解密就能校验。
 - `last_write` 用于判断 tile 是否闲置（整理）。
 - `live_bytes` 是该 object 中仍被 slice 引用的字节数，用来计算垃圾比。
+- 一个 object 当前只被一个 blob 引用，但元数据不禁止共享（例如将来的克隆）。object 属于哪个 blob，通过 `slices` 的 `object_id` 索引反查，`objects` 表里不存 `blob_id`。没有被任何 slice 引用的 object 是待回收的垃圾。
 - `replicas` 中的每一行都表示该副本已完整落盘：副本行只在数据写完之后才插入。
 - `expire_at` 只对缓存副本有意义：到期后可被淘汰。缓存副本不计入副本数。
 - 一个 blob 的所有 tile 默认尽量放在同一个存储位置，满了再溢出（粘性放置），平时 blob 的可读性只取决于少数几块盘。
@@ -45,10 +46,18 @@ locations(location_id, name, tags, device_id, limits, ...)
 
 1. `WriteAt` 把数据放入该 blob 的内存缓冲。
 2. 在 `Flush`、关闭、缓冲写满、定时器或内存压力时刷出。
-3. 刷出：按 tile 边界拆分 → 按 object 上限切分 → 压缩 → 加密 → 生成随机 `object_id` → 按放置策略规划出的目标存储位置 `Put`（有写缓存则先到写缓存要求指定的位置）。
+3. 刷出：按 tile 边界拆分 → 按 object 上限切分 →（压缩 → 加密，第一版不做）→ 生成随机 `object_id` → 按放置策略规划出的目标存储位置 `Put`（有写缓存则先到写缓存要求指定的位置）。
 4. **数据落盘后**，在一个 SQLite 事务里写入 `objects`、`replicas`、新 slice（`seq` 递增）、更新 tile 的 `version` 和 blob 长度。
 
 崩溃发生在第 3、4 步之间，只会留下没有元数据引用的孤儿 object，由对账任务回收；已提交的数据完整。未 `Flush` 的缓冲丢失，符合常规文件系统语义。
+
+> **注意：孤儿回收必须有宽限期。** 第 3 步写完 object、第 4 步提交元数据之前，这个 object 没有被任何 slice 引用，看起来与孤儿完全相同。对账任务只能回收存在时间超过某个阈值的 object，否则会误删正在写入的数据，造成数据丢失。迁移时目标存储位置上已复制、尚未插入副本行的 object 同理。
+>
+> **面向用户的回收命令（如 `gc`）必须明确提醒这一点：**
+> - 默认只预览（dry-run），列出将要删除的 object 及其大小，由用户确认后才真正删除。
+> - 默认使用宽限期；允许用户缩短或取消宽限期时，必须显式确认，并警告：这可能删掉正在写入或迁移中的数据，造成数据丢失。
+> - 存在正在进行的写入或迁移任务时，命令要提示或拒绝执行。
+> - 命令输出要写明所用的宽限期，以及被排除的（尚在宽限期内的）object 数量。
 
 写策略决定 `Flush` 何时返回：写缓存完成、k 份持久副本，或全部持久副本。尚未补齐的副本由调和器异步补齐，在此之前数据的份数少于预期。
 
@@ -102,13 +111,13 @@ locations(location_id, name, tags, device_id, limits, ...)
 ## 一致性约定
 
 1. 元数据库是 blob 到 object 映射的唯一来源。
-2. 先写数据，后切元数据指针；崩溃残留由对账回收。
+2. 先写数据，后切元数据指针；崩溃残留由对账回收，回收只针对超过宽限期的 object。
 3. 一次刷出涉及的多个 object，在一个事务内切换。
 4. 迁移、整理等任务由调和器按"期望与实际的差异"重新计算，任务本身幂等；副本行和 slice 只在数据完整后才出现，不暴露半成品。
 
 ## 已知缺口（实现前需设计清楚）
 
-- **回收**：延迟删除的宽限期；object 引用计数与 `live_bytes` 的记账；孤儿 object 的回收；blob 被删除时尚有读者。
+- **回收**：延迟删除的宽限期；object 引用计数与 `live_bytes` 的记账；孤儿 object 的回收（**必须有宽限期，见写路径一节的注意事项**）；blob 被删除时尚有读者。
 - **scrub / fsck 是一等任务**：校验和验证、用其他副本修复；双向孤儿检查（元数据有记录而存储位置没有对象，存储位置有对象而元数据没有记录）。
 - **空间放大**：部分被覆盖的 object 整体仍被引用，需靠 `live_bytes` 驱动整理。
 - **小 object 对本地文件系统不友好**：一 object 一文件在频繁小 `Flush` 下代价大。存储位置内部可改用追加式段文件加索引，这藏在存储层接口之后，不影响本层。

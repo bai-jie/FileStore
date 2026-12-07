@@ -37,7 +37,7 @@
 | `WriteAt(blob, off, data)` | 写；先进入内存缓冲 |
 | `Truncate(blob, size)` | 改变长度 |
 | `Length(blob)` | 当前长度（长度归数据层持有） |
-| `Flush(blob)` | 把该 blob 的缓冲持久化并提交元数据 |
+| `Flush(blob)` | 把该 blob 的缓冲持久化并提交元数据；何时返回由策略的写策略决定，回报条件无法满足时返回错误 |
 | `Delete(blob)` | 删除 blob 及其数据 |
 | `Invalidate(blobs)` | 通知这些 blob 的策略已变化，需要重新评估 |
 | `PlacementStatus(blob)` | 查询放置状态：每条要求需要几份、已有几份、几份在线 |
