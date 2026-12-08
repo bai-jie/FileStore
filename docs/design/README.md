@@ -1,0 +1,17 @@
+# 设计文档
+
+状态：全部为草案，未实现。
+
+- 总览
+  - [layering.md](layering.md) — 三层划分与层间接口
+- 命名层
+  - （未设计）
+- 数据层
+  - [data-layer.md](data-layer.md) — 数据模型、读写路径、整理、元数据表
+  - [placement.md](placement.md) — 放置策略：副本要求、缓存、读写策略
+  - [reclaim.md](reclaim.md) — 回收：待删除表、租约、gc 命令
+  - [concurrency.md](concurrency.md) — 并发：blob 锁与缓冲、读的一致性
+- 存储层
+  - （未设计）
+- 接口层
+  - （未设计）
