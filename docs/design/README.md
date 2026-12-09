@@ -11,6 +11,8 @@
   - [placement.md](placement.md) — 放置策略：副本要求、缓存、读写策略
   - [reclaim.md](reclaim.md) — 回收：待删除表、租约、gc 命令
   - [concurrency.md](concurrency.md) — 并发：blob 锁与缓冲、读的一致性
+- 位置管理（控制面）
+  - [locations.md](locations.md) — 存储位置生命周期：状态、添加、只读、下线、上线、排空、移除
 - 存储层
   - （未设计）
 - 接口层

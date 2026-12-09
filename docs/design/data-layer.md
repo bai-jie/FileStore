@@ -30,7 +30,7 @@ slices(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
 tile_state(blob_id, tile_idx, version, last_write)   -- 首次写该 tile 时才创建
 objects(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
 replicas(object_id, location_id, expire_at)   -- expire_at 为空表示无有效期
-locations(location_id, name, tags, limits, ...)
+locations(location_id, name, tags, limits, ...)   -- 由位置管理维护，数据层通过位置视图读取
 gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object，详见回收设计
 ```
 
