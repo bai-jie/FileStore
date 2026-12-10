@@ -622,6 +622,43 @@ mod tests {
     }
 
     #[test]
+    fn compaction_leaves_large_clean_slices_alone() {
+        let env = Env::with_compact_threshold(usize::MAX);
+        let id = env.layer.create().unwrap();
+        // tile 0（16 字节）：写满，被切成 6、6、4 字节的 object。
+        env.layer.write_at(id, 0, &[1; 16]).unwrap();
+        env.layer.flush(id).unwrap();
+        let big_before = env.control.object_ids();
+        // 在第一个 object 的中间改 1 字节，再在尾部改 1 字节。
+        env.layer.write_at(id, 2, &[9; 1]).unwrap();
+        env.layer.flush(id).unwrap();
+        env.layer.write_at(id, 14, &[8; 1]).unwrap();
+        env.layer.flush(id).unwrap();
+        assert_eq!(env.layer.compact_blob(id, true).unwrap(), 1);
+        let mut expect = vec![1u8; 16];
+        expect[2] = 9;
+        expect[14] = 8;
+        assert_eq!(env.layer.read_at(id, 0, 16).unwrap(), expect);
+        // 中间那个 6 字节的 object（6..12）完整可见，整理后仍被 slice 引用，没有被重写。
+        let still: usize = big_before
+            .iter()
+            .filter(|o| {
+                env.meta
+                    .with(|c| {
+                        Ok(c.query_row(
+                            "SELECT COUNT(*) FROM slices WHERE object_id=?1",
+                            rusqlite::params![o.0.as_slice()],
+                            |r| r.get::<_, i64>(0),
+                        )?)
+                    })
+                    .unwrap()
+                    > 0
+            })
+            .count();
+        assert_eq!(still, 1, "只有完整可见的那个大 slice 原样保留");
+    }
+
+    #[test]
     fn many_disjoint_small_runs_are_not_recompacted_on_every_flush() {
         // 许多互不相连的小段，整理之后还是同样多的段：不该每次刷出都整理重写。
         let env = Env::with_compact_threshold(8);

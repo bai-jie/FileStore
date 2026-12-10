@@ -61,7 +61,30 @@ impl DataLayer {
 
         // 2. 算出整理之后的样子：可见部分合并成连续的段，空洞保持为空洞。
         let spans: Vec<_> = rows.iter().map(SliceRow::span).collect();
-        let segments = resolve(&spans, start, end);
+        let all_segments = resolve(&spans, start, end);
+        // 已经完整可见、又足够大的 slice 原样保留，不重写：只整理它们之间零碎和被遮住的部分，
+        // 否则在一个大 tile 里反复写小块，每次都要把整个 tile 重写一遍。
+        let mut visible_parts = vec![0usize; rows.len()];
+        for seg in &all_segments {
+            visible_parts[seg.slice] += 1;
+        }
+        let keep: Vec<bool> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                visible_parts[i] == 1
+                    && r.object_offset == 0
+                    && r.length >= self.options.max_object_size / 2
+                    && all_segments
+                        .iter()
+                        .any(|g| g.slice == i && g.len == r.length)
+            })
+            .collect();
+        let segments: Vec<_> = all_segments
+            .iter()
+            .copied()
+            .filter(|g| !keep[g.slice])
+            .collect();
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for seg in &segments {
             match runs.last_mut() {
@@ -70,8 +93,14 @@ impl DataLayer {
             }
         }
         let visible: u64 = runs.iter().map(|(_, l)| *l).sum();
-        let total: u64 = rows.iter().map(|r| r.length).sum();
+        let total: u64 = rows
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| !**k)
+            .map(|(r, _)| r.length)
+            .sum();
         let garbage = total - visible;
+        let work_rows = keep.iter().filter(|k| !**k).count();
         let new_count: u64 = runs
             .iter()
             .map(|(_, l)| l.div_ceil(self.options.max_object_size))
@@ -79,14 +108,14 @@ impl DataLayer {
 
         // slice 多要整理后能少掉不少才算触发条件（至少阈值的一半）：许多互不相连的
         // 小段，整理之后还是同样多的段，反复整理只是白白重写。
-        let gain = (rows.len() as u64).saturating_sub(new_count);
+        let gain = (work_rows as u64).saturating_sub(new_count);
         let triggered = (rows.len() >= self.options.compact_slice_threshold
             && gain >= (self.options.compact_slice_threshold as u64 / 2).max(1))
             || (total > 0 && garbage as f64 / total as f64 >= self.options.compact_garbage_ratio);
         if !force && !triggered {
             return Ok(CompactOutcome::NotNeeded);
         }
-        if garbage == 0 && rows.len() as u64 <= new_count {
+        if work_rows == 0 || (garbage == 0 && work_rows as u64 <= new_count) {
             return Ok(CompactOutcome::NotNeeded);
         }
 
@@ -129,7 +158,12 @@ impl DataLayer {
 
         // 4. 提交：版本没变才切换。
         let old_objects: Vec<ObjectId> = {
-            let mut v: Vec<_> = rows.iter().map(|r| r.object_id).collect();
+            let mut v: Vec<_> = rows
+                .iter()
+                .zip(&keep)
+                .filter(|(_, k)| !**k)
+                .map(|(r, _)| r.object_id)
+                .collect();
             v.sort();
             v.dedup();
             v
@@ -151,10 +185,22 @@ impl DataLayer {
             for u in &uploaded {
                 super::commit_object(&tx, u)?;
             }
-            tx.execute(
-                "DELETE FROM slices WHERE blob_id=?1 AND tile_idx=?2",
-                params![id.0.as_slice(), tile as i64],
-            )?;
+            for (r, k) in rows.iter().zip(&keep) {
+                if !*k {
+                    tx.execute(
+                        "DELETE FROM slices WHERE blob_id=?1 AND tile_idx=?2 AND seq=?3",
+                        params![id.0.as_slice(), tile as i64, r.seq as i64],
+                    )?;
+                }
+            }
+            // 新 slice 的序号接在保留的 slice 之后；它们互不重叠，也不与保留的重叠。
+            let base = rows
+                .iter()
+                .zip(&keep)
+                .filter(|(_, k)| **k)
+                .map(|(r, _)| r.seq as i64)
+                .max()
+                .unwrap_or(0);
             for (i, u) in uploaded.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO slices(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
@@ -165,7 +211,7 @@ impl DataLayer {
                         u.blob_offset as i64,
                         u.len as i64,
                         u.object_id.0.as_slice(),
-                        i as i64 + 1
+                        base + i as i64 + 1
                     ],
                 )?;
             }
