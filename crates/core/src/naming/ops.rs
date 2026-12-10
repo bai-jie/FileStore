@@ -104,6 +104,7 @@ impl Fs {
         mode: u16,
         umask: u16,
         target: Option<&str>,
+        rdev: u32,
     ) -> Result<Attr, FsError> {
         check_name(name)?;
         // 先在数据层创建 blob，再把它写进 inode；中间失败时尽量删掉。
@@ -132,8 +133,8 @@ impl Fs {
             }
             let nlink = if kind == Kind::Dir { 2 } else { 1 };
             tx.execute(
-                "INSERT INTO inodes(kind, mode, uid, gid, atime, mtime, ctime, nlink, parent, blob_id, target)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO inodes(kind, mode, uid, gid, atime, mtime, ctime, nlink, parent, blob_id, target, rdev)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     kind.code(),
                     mode as i64,
@@ -143,7 +144,8 @@ impl Fs {
                     nlink,
                     if kind == Kind::Dir { parent as i64 } else { 0 },
                     blob.map(|b| b.0.to_vec()),
-                    target
+                    target,
+                    rdev as i64
                 ],
             )?;
             let ino = tx.last_insert_rowid() as u64;
@@ -168,6 +170,36 @@ impl Fs {
         }
     }
 
+    /// 创建特殊文件（管道、套接字、字符设备、块设备）。设备文件需要超级用户。
+    #[allow(clippy::too_many_arguments)]
+    /// 目录的上一级（根的上一级是它自己）；不检查权限。
+    pub fn parent_of_dir(&self, ino: Ino) -> Result<Ino, FsError> {
+        self.read_conn(|c| {
+            let n = require(c, ino)?;
+            Ok(if ino == ROOT { ROOT } else { n.parent })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mknod(
+        &self,
+        ctx: &Ctx,
+        parent: Ino,
+        name: &str,
+        kind: Kind,
+        mode: u16,
+        umask: u16,
+        rdev: u32,
+    ) -> Result<Attr, FsError> {
+        match kind {
+            Kind::Fifo | Kind::Socket => {}
+            Kind::CharDev | Kind::BlockDev if ctx.uid == 0 => {}
+            Kind::CharDev | Kind::BlockDev => return Err(FsError::Perm),
+            _ => return Err(FsError::Invalid),
+        }
+        self.create_node(ctx, parent, name, kind, mode, umask, None, rdev)
+    }
+
     pub fn mkdir(
         &self,
         ctx: &Ctx,
@@ -176,7 +208,7 @@ impl Fs {
         mode: u16,
         umask: u16,
     ) -> Result<Attr, FsError> {
-        self.create_node(ctx, parent, name, Kind::Dir, mode, umask, None)
+        self.create_node(ctx, parent, name, Kind::Dir, mode, umask, None, 0)
     }
 
     /// 创建普通文件。创建之后需要读写时再调用 `open`。
@@ -188,7 +220,7 @@ impl Fs {
         mode: u16,
         umask: u16,
     ) -> Result<Attr, FsError> {
-        self.create_node(ctx, parent, name, Kind::File, mode, umask, None)
+        self.create_node(ctx, parent, name, Kind::File, mode, umask, None, 0)
     }
 
     pub fn symlink(
@@ -204,7 +236,7 @@ impl Fs {
         if target.len() > MAX_SYMLINK {
             return Err(FsError::NameTooLong);
         }
-        self.create_node(ctx, parent, name, Kind::Symlink, 0o777, 0, Some(target))
+        self.create_node(ctx, parent, name, Kind::Symlink, 0o777, 0, Some(target), 0)
     }
 
     pub fn readlink(&self, ino: Ino) -> Result<String, FsError> {
@@ -545,7 +577,13 @@ impl Fs {
             }
             if set.atime.is_some() || set.mtime.is_some() {
                 if !owner {
-                    return Err(FsError::Perm);
+                    if set.times_now && allowed(ctx, &node, WRITE_MASK) {
+                        // 没有所有权，但有写权限：只允许设成现在。
+                    } else if set.times_now {
+                        return Err(FsError::Access);
+                    } else {
+                        return Err(FsError::Perm);
+                    }
                 }
                 if let Some(t) = set.atime {
                     tx.execute(
@@ -564,10 +602,12 @@ impl Fs {
             if let Some(size) = set.size {
                 match node.kind {
                     Kind::Dir => return Err(FsError::IsDir),
-                    Kind::Symlink => return Err(FsError::Invalid),
+                    Kind::Symlink | Kind::Fifo | Kind::Socket | Kind::CharDev | Kind::BlockDev => {
+                        return Err(FsError::Invalid);
+                    }
                     Kind::File => {}
                 }
-                if !allowed(ctx, &node, WRITE_MASK) {
+                if !set.opened_for_write && !allowed(ctx, &node, WRITE_MASK) {
                     return Err(FsError::Access);
                 }
                 truncate = node.blob.map(|b| (b, size));

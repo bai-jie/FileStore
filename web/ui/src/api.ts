@@ -20,7 +20,7 @@ export interface Location {
 }
 export interface Entry {
   name: string
-  kind: 'file' | 'dir' | 'symlink'
+  kind: 'file' | 'dir' | 'symlink' | 'special'
   length: number
   mtime: number
 }

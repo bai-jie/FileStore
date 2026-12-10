@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS params(
@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS inodes(
     nlink INTEGER NOT NULL,
     parent INTEGER NOT NULL DEFAULT 0,
     blob_id BLOB,
-    target TEXT
+    target TEXT,
+    rdev INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS dentries(
     parent INTEGER NOT NULL,
@@ -103,8 +104,17 @@ CREATE TABLE IF NOT EXISTS gc_queue(
 
 /// 从 `from` 版本逐版升级到当前版本；全新的库 `from` 是 0，建表已经是最新结构。
 fn migrate(conn: &Connection, from: i64) -> Result<(), DataError> {
-    // 例：if from < 2 { conn.execute_batch("ALTER TABLE ...")?; }
-    let _ = from;
+    // 版本 2：inode 增加设备号，用来支持设备文件。
+    if from == 1 {
+        let has: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('inodes') WHERE name='rdev'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has == 0 {
+            conn.execute_batch("ALTER TABLE inodes ADD COLUMN rdev INTEGER NOT NULL DEFAULT 0")?;
+        }
+    }
     conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
     Ok(())
 }
@@ -243,6 +253,36 @@ impl Meta {
 #[cfg(test)]
 mod version_tests {
     use super::*;
+
+    #[test]
+    fn a_version_1_database_is_upgraded_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            // 版本 1 的 inodes 表：没有 rdev。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE params(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE inodes(ino INTEGER PRIMARY KEY AUTOINCREMENT, kind INTEGER NOT NULL,
+                   mode INTEGER NOT NULL, uid INTEGER NOT NULL, gid INTEGER NOT NULL,
+                   atime INTEGER NOT NULL, mtime INTEGER NOT NULL, ctime INTEGER NOT NULL,
+                   nlink INTEGER NOT NULL, parent INTEGER NOT NULL DEFAULT 0, blob_id BLOB, target TEXT);
+                 INSERT INTO inodes(kind, mode, uid, gid, atime, mtime, ctime, nlink) VALUES(1, 420, 0, 0, 1, 1, 1, 1);
+                 PRAGMA user_version=1;",
+            )
+            .unwrap();
+        }
+        let m = Meta::open(&path).unwrap();
+        let (v, rdev): (i64, i64) = m
+            .with(|c| {
+                Ok((
+                    c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    c.query_row("SELECT rdev FROM inodes", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((v, rdev), (SCHEMA_VERSION, 0));
+    }
 
     #[test]
     fn new_databases_get_the_current_version_and_newer_ones_are_refused() {

@@ -915,3 +915,52 @@ fn readdir_pages_in_name_order_and_times_move_with_changes() {
         "写入后立刻可见新的修改时间"
     );
 }
+
+#[test]
+fn special_files_keep_type_and_device_number_and_follow_link_and_unlink_rules() {
+    let w = World::new();
+    let root = Ctx::root();
+    let a =
+        w.fs.mknod(&root, ROOT, "pipe", Kind::Fifo, 0o644, 0o022, 0)
+            .unwrap();
+    assert_eq!(
+        (a.kind, a.mode, a.length, a.nlink),
+        (Kind::Fifo, 0o644, 0, 1)
+    );
+    let d =
+        w.fs.mknod(&root, ROOT, "dev", Kind::CharDev, 0o600, 0, 0x0102)
+            .unwrap();
+    assert_eq!((d.kind, d.rdev), (Kind::CharDev, 0x0102));
+    let s =
+        w.fs.mknod(&root, ROOT, "sock", Kind::Socket, 0o755, 0, 0)
+            .unwrap();
+    assert_eq!(s.kind, Kind::Socket);
+    // 硬链接和改名都保持类型。
+    w.fs.link(&root, a.ino, ROOT, "pipe2").unwrap();
+    assert_eq!(w.fs.getattr(a.ino).unwrap().nlink, 2);
+    w.fs.unlink(&root, ROOT, "pipe").unwrap();
+    assert_eq!(w.fs.lookup(&root, ROOT, "pipe2").unwrap().kind, Kind::Fifo);
+    // 普通用户不能创建设备文件，但可以创建管道。
+    let u = alice();
+    w.fs.setattr(
+        &root,
+        ROOT,
+        &SetAttr {
+            mode: Some(0o777),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        w.fs.mknod(&u, ROOT, "d2", Kind::BlockDev, 0o600, 0, 1),
+        Err(FsError::Perm)
+    );
+    w.fs.mknod(&u, ROOT, "p3", Kind::Fifo, 0o600, 0, 0).unwrap();
+    // 不能当普通文件打开读写。
+    assert!(w.fs.open(&root, d.ino, true, false).is_err());
+    // 目录不能用 mknod 创建。
+    assert_eq!(
+        w.fs.mknod(&root, ROOT, "x", Kind::Dir, 0o755, 0, 0),
+        Err(FsError::Invalid)
+    );
+}

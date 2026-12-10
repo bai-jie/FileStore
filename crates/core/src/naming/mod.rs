@@ -29,6 +29,10 @@ pub enum Kind {
     File,
     Dir,
     Symlink,
+    Fifo,
+    Socket,
+    CharDev,
+    BlockDev,
 }
 
 impl Kind {
@@ -37,6 +41,10 @@ impl Kind {
             Kind::File => 1,
             Kind::Dir => 2,
             Kind::Symlink => 3,
+            Kind::Fifo => 4,
+            Kind::Socket => 5,
+            Kind::CharDev => 6,
+            Kind::BlockDev => 7,
         }
     }
 
@@ -45,6 +53,10 @@ impl Kind {
             1 => Ok(Kind::File),
             2 => Ok(Kind::Dir),
             3 => Ok(Kind::Symlink),
+            4 => Ok(Kind::Fifo),
+            5 => Ok(Kind::Socket),
+            6 => Ok(Kind::CharDev),
+            7 => Ok(Kind::BlockDev),
             _ => Err(FsError::Meta(format!("未知的 inode 类型 {c}"))),
         }
     }
@@ -82,6 +94,8 @@ impl Ctx {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attr {
+    /// 设备文件的设备号，其他类型是 0。
+    pub rdev: u32,
     pub ino: Ino,
     pub kind: Kind,
     /// 权限位，含 setuid、setgid、粘滞位（0o7777）。
@@ -105,6 +119,10 @@ pub struct DirEntry {
 
 #[derive(Clone, Debug, Default)]
 pub struct SetAttr {
+    /// 通过已经打开且可写的句柄截断：打开时已经检查过权限，这里不再检查。
+    pub opened_for_write: bool,
+    /// 时间都是“现在”（touch 之类）：有写权限就可以，不必是所有者。
+    pub times_now: bool,
     pub mode: Option<u16>,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
@@ -144,10 +162,11 @@ pub(crate) struct Inode {
     pub parent: Ino,
     pub blob: Option<BlobId>,
     pub target: Option<String>,
+    pub rdev: u32,
 }
 
 const INODE_COLS: &str =
-    "ino, kind, mode, uid, gid, atime, mtime, ctime, nlink, parent, blob_id, target";
+    "ino, kind, mode, uid, gid, atime, mtime, ctime, nlink, parent, blob_id, target, rdev";
 
 pub(crate) fn load(c: &Connection, ino: Ino) -> Result<Option<Inode>, FsError> {
     let row = c
@@ -168,11 +187,13 @@ pub(crate) fn load(c: &Connection, ino: Ino) -> Result<Option<Inode>, FsError> {
                     r.get::<_, i64>(9)?,
                     r.get::<_, Option<Vec<u8>>>(10)?,
                     r.get::<_, Option<String>>(11)?,
+                    r.get::<_, i64>(12)?,
                 ))
             },
         )
         .optional()?;
-    let Some((ino, kind, mode, uid, gid, at, mt, ct, nlink, parent, blob, target)) = row else {
+    let Some((ino, kind, mode, uid, gid, at, mt, ct, nlink, parent, blob, target, rdev)) = row
+    else {
         return Ok(None);
     };
     let blob = match blob {
@@ -195,6 +216,7 @@ pub(crate) fn load(c: &Connection, ino: Ino) -> Result<Option<Inode>, FsError> {
         parent: parent as u64,
         blob,
         target,
+        rdev: rdev as u32,
     }))
 }
 
@@ -341,7 +363,9 @@ impl Fs {
                 node.target.as_ref().map_or(0, |t| t.len() as u64),
                 node.mtime,
             ),
-            Kind::Dir => (0, node.mtime),
+            Kind::Dir | Kind::Fifo | Kind::Socket | Kind::CharDev | Kind::BlockDev => {
+                (0, node.mtime)
+            }
         };
         Ok(Attr {
             ino: node.ino,
@@ -353,6 +377,7 @@ impl Fs {
             mtime,
             ctime: node.ctime.max(mtime),
             nlink: node.nlink,
+            rdev: node.rdev,
             length,
         })
     }
@@ -385,7 +410,9 @@ impl Fs {
         let node = self.read_conn(|c| require(c, ino))?;
         match node.kind {
             Kind::Dir => return Err(FsError::IsDir),
-            Kind::Symlink => return Err(FsError::Invalid),
+            Kind::Symlink | Kind::Fifo | Kind::Socket | Kind::CharDev | Kind::BlockDev => {
+                return Err(FsError::Invalid);
+            }
             Kind::File => {}
         }
         let mask = if read { READ_MASK } else { 0 } | if write { WRITE_MASK } else { 0 };
@@ -430,7 +457,9 @@ impl Fs {
         let node = self.read_conn(|c| require(c, ino))?;
         match node.kind {
             Kind::Dir => Err(FsError::IsDir),
-            Kind::Symlink => Err(FsError::Invalid),
+            Kind::Symlink | Kind::Fifo | Kind::Socket | Kind::CharDev | Kind::BlockDev => {
+                Err(FsError::Invalid)
+            }
             Kind::File => {
                 let blob = node
                     .blob

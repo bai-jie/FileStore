@@ -64,6 +64,23 @@ fn ctx(req: &Request) -> Ctx {
     }
 }
 
+/// 带附加组的调用者身份：请求里只有 uid 和 gid，附加组要从进程信息里读。
+/// 只在需要按组判断的操作（改属主属组）里用。读不到时退回没有附加组。
+fn ctx_with_groups(req: &Request) -> Ctx {
+    let mut c = ctx(req);
+    let pid = req.pid();
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        && let Some(line) = status.lines().find(|l| l.starts_with("Groups:"))
+    {
+        c.groups = line
+            .trim_start_matches("Groups:")
+            .split_whitespace()
+            .filter_map(|g| g.parse().ok())
+            .collect();
+    }
+    c
+}
+
 fn err(e: &FsError) -> Errno {
     Errno::from_i32(e.errno())
 }
@@ -77,6 +94,10 @@ fn file_type(k: Kind) -> FileType {
         Kind::File => FileType::RegularFile,
         Kind::Dir => FileType::Directory,
         Kind::Symlink => FileType::Symlink,
+        Kind::Fifo => FileType::NamedPipe,
+        Kind::Socket => FileType::Socket,
+        Kind::CharDev => FileType::CharDevice,
+        Kind::BlockDev => FileType::BlockDevice,
     }
 }
 
@@ -94,7 +115,7 @@ fn attr(a: &Attr) -> FileAttr {
         nlink: a.nlink,
         uid: a.uid,
         gid: a.gid,
-        rdev: 0,
+        rdev: a.rdev,
         blksize: BLOCK,
         flags: 0,
     }
@@ -144,12 +165,12 @@ impl fuser::Filesystem for FuseFs {
         atime: Option<TimeOrNow>,
         mtime: Option<TimeOrNow>,
         _ctime: Option<SystemTime>,
-        _fh: Option<FileHandle>,
+        fh: Option<FileHandle>,
         _crtime: Option<SystemTime>,
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<fuser::BsdFileFlags>,
-        _kill_suid_gid: bool,
+        kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let now = Timestamp(
@@ -158,6 +179,11 @@ impl fuser::Filesystem for FuseFs {
                 .map_or(0, |d| d.as_millis() as u64),
         );
         let set = SetAttr {
+            // 通过文件句柄截断（ftruncate）：内核已经按打开时的模式放行。
+            opened_for_write: fh.is_some() && size.is_some(),
+            times_now: (atime.is_some() || mtime.is_some())
+                && !matches!(atime, Some(TimeOrNow::SpecificTime(_)))
+                && !matches!(mtime, Some(TimeOrNow::SpecificTime(_))),
             mode: mode.map(|m| (m & 0o7777) as u16),
             uid,
             gid,
@@ -165,7 +191,27 @@ impl fuser::Filesystem for FuseFs {
             atime: atime.map(|t| timestamp(t, now)),
             mtime: mtime.map(|t| timestamp(t, now)),
         };
-        match self.fs.setattr(&ctx(req), ino.0, &set) {
+        // 内核为了清掉 setuid/setgid 位发来的只带模式的请求，不是用户的 chmod，不查所有者。
+        let only_mode = set.mode.is_some()
+            && set.uid.is_none()
+            && set.gid.is_none()
+            && set.size.is_none()
+            && set.atime.is_none()
+            && set.mtime.is_none();
+        // 只是在清掉 setuid/setgid 位（内核写文件时发来的）：新模式等于现模式去掉这两位。
+        let only_clears_priv_bits = only_mode
+            && self.fs.getattr(ino.0).is_ok_and(|cur| {
+                let new = set.mode.unwrap_or(0);
+                new != cur.mode && new == cur.mode & !0o6000
+            });
+        let c = if only_mode && (kill_suid_gid || only_clears_priv_bits) {
+            Ctx::root()
+        } else if set.uid.is_some() || set.gid.is_some() {
+            ctx_with_groups(req)
+        } else {
+            ctx(req)
+        };
+        match self.fs.setattr(&c, ino.0, &set) {
             Ok(a) => reply.attr(&TTL, &attr(&a)),
             Err(e) => reply.error(err(&e)),
         }
@@ -185,22 +231,29 @@ impl fuser::Filesystem for FuseFs {
         n: &OsStr,
         mode: u32,
         umask: u32,
-        _rdev: u32,
+        rdev: u32,
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
-        // 只支持普通文件，设备、管道、套接字没有实现。
-        if mode & libc::S_IFMT != libc::S_IFREG {
-            return reply.error(Errno::ENOSYS);
-        }
+        let kind = match mode & libc::S_IFMT {
+            libc::S_IFREG => Kind::File,
+            libc::S_IFIFO => Kind::Fifo,
+            libc::S_IFSOCK => Kind::Socket,
+            libc::S_IFCHR => Kind::CharDev,
+            libc::S_IFBLK => Kind::BlockDev,
+            _ => return reply.error(Errno::EINVAL),
+        };
         let n = match name(n) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        match self
-            .fs
-            .create(&ctx(req), parent.0, n, (mode & 0o7777) as u16, umask as u16)
-        {
+        let (m, u) = ((mode & 0o7777) as u16, umask as u16);
+        let r = if kind == Kind::File {
+            self.fs.create(&ctx(req), parent.0, n, m, u)
+        } else {
+            self.fs.mknod(&ctx(req), parent.0, n, kind, m, u, rdev)
+        };
+        match r {
             Ok(a) => reply.entry(&TTL, &attr(&a), Generation(0)),
             Err(e) => reply.error(err(&e)),
         }
@@ -474,11 +527,11 @@ impl fuser::Filesystem for FuseFs {
     fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let c = ctx(req);
         let result = (|| -> Result<Vec<(u64, FileType, String)>, FsError> {
-            let me = self.fs.lookup(&c, ino.0, ".")?;
-            let up = self.fs.lookup(&c, ino.0, "..")?;
+            // 打开目录只需要读权限；用 lookup 取 . 和 .. 会要求执行权限，所以直接取上一级。
+            let up = self.fs.parent_of_dir(ino.0)?;
             let mut v = vec![
-                (me.ino, FileType::Directory, ".".to_string()),
-                (up.ino, FileType::Directory, "..".to_string()),
+                (ino.0, FileType::Directory, ".".to_string()),
+                (up, FileType::Directory, "..".to_string()),
             ];
             let mut after: Option<String> = None;
             loop {

@@ -93,6 +93,10 @@ fn kind_char(k: Kind) -> char {
         Kind::File => '-',
         Kind::Dir => 'd',
         Kind::Symlink => 'l',
+        Kind::Fifo => 'p',
+        Kind::Socket => 's',
+        Kind::CharDev => 'c',
+        Kind::BlockDev => 'b',
     }
 }
 

@@ -459,6 +459,7 @@ fn attr_json(name: &str, a: &Attr) -> String {
         Kind::File => "file",
         Kind::Dir => "dir",
         Kind::Symlink => "symlink",
+        Kind::Fifo | Kind::Socket | Kind::CharDev | Kind::BlockDev => "special",
     };
     json::object(&[
         ("name", json::string(name)),
