@@ -5,6 +5,7 @@ pub mod data;
 pub mod locations;
 pub mod meta;
 pub mod placement;
+pub mod policy_store;
 pub mod storage;
 mod util;
 

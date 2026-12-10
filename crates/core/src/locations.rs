@@ -1,6 +1,7 @@
 //! 位置管理（最小版本）：记录存储位置，添加时核对并写入身份标记，启动时接入。
 //!
-//! 还没有生命周期状态（启用、只读、下线、排空），所有记录的位置都当作启用。
+//! 记录里带标签和意图（启用、只读、下线、排空）；观察状态（在线、离线）不持久化，
+//! 由启动时的接入结果决定。
 
 use std::fmt;
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use rusqlite::params;
 use crate::clock::Clock;
 use crate::data::DataError;
 use crate::meta::Meta;
+use crate::placement::{Intent, LocationInfo, Observed, Tags};
 use crate::storage::{Config, Driver, LocationId, ObjectStore};
 use crate::util::{hex, random16};
 
@@ -42,6 +44,8 @@ pub struct LocationRecord {
     pub name: String,
     pub driver: String,
     pub config: Config,
+    pub tags: Tags,
+    pub intent: Intent,
 }
 
 fn encode(config: &Config) -> String {
@@ -129,6 +133,8 @@ pub fn add(
             name: name.into(),
             driver: driver.into(),
             config,
+            tags: Tags::new(),
+            intent: Intent::Enabled,
         })
     })();
     // 释放目录上的独占锁，之后由启动时的接入重新持有。
@@ -139,7 +145,7 @@ pub fn add(
 pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
     let rows = meta.with(|c| {
         let mut stmt = c.prepare(
-            "SELECT location_id, name, driver, config FROM locations ORDER BY created_at, name",
+            "SELECT location_id, name, driver, config, tags, intent FROM locations ORDER BY created_at, name",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -147,6 +153,8 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut v = Vec::new();
@@ -156,18 +164,111 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
         Ok(v)
     })?;
     rows.into_iter()
-        .map(|(id, name, driver, config)| {
+        .map(|(id, name, driver, config, tags, intent)| {
             let id: [u8; 16] = id
                 .try_into()
                 .map_err(|_| ControlError("位置 id 长度不对".into()))?;
             Ok(LocationRecord {
                 id: LocationId(id),
-                name,
+                name: name.clone(),
                 driver,
                 config: decode(&config),
+                tags: decode_tags(&tags),
+                intent: parse_intent(&intent)
+                    .ok_or_else(|| ControlError(format!("位置 {name} 的意图无法识别：{intent}")))?,
             })
         })
         .collect()
+}
+
+fn decode_tags(s: &str) -> Tags {
+    s.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+pub fn intent_name(i: Intent) -> &'static str {
+    match i {
+        Intent::Enabled => "enabled",
+        Intent::ReadOnly => "read-only",
+        Intent::Offline => "offline",
+        Intent::Draining => "draining",
+    }
+}
+
+pub fn parse_intent(s: &str) -> Option<Intent> {
+    Some(match s {
+        "enabled" => Intent::Enabled,
+        "read-only" => Intent::ReadOnly,
+        "offline" => Intent::Offline,
+        "draining" => Intent::Draining,
+        _ => return None,
+    })
+}
+
+fn find_by_name(meta: &Meta, name: &str) -> Result<LocationId, ControlError> {
+    list(meta)?
+        .into_iter()
+        .find(|r| r.name == name)
+        .map(|r| r.id)
+        .ok_or_else(|| ControlError(format!("没有名为 {name} 的位置")))
+}
+
+/// 整体替换一个位置的标签。
+pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError> {
+    if tags
+        .iter()
+        .any(|(k, v)| k.is_empty() || k.contains(['=', '\n']) || v.contains('\n'))
+    {
+        return Err(ControlError(
+            "标签的键不能为空，不能含 = 或换行，值不能含换行".into(),
+        ));
+    }
+    let id = find_by_name(meta, name)?;
+    let text: String = tags.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    meta.with(|c| {
+        c.execute(
+            "UPDATE locations SET tags=?1 WHERE location_id=?2",
+            params![text, id.0.as_slice()],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub fn set_intent(meta: &Meta, name: &str, intent: Intent) -> Result<(), ControlError> {
+    let id = find_by_name(meta, name)?;
+    meta.with(|c| {
+        c.execute(
+            "UPDATE locations SET intent=?1 WHERE location_id=?2",
+            params![intent_name(intent), id.0.as_slice()],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// 位置视图：记录里的标签和意图，加上这次启动的接入结果（接入成功算在线）。
+pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, ControlError> {
+    Ok(list(meta)?
+        .into_iter()
+        .map(|r| {
+            let online = attached.stores.iter().any(|(id, _)| *id == r.id);
+            LocationInfo {
+                id: r.id,
+                name: r.name,
+                tags: r.tags,
+                intent: r.intent,
+                observed: if online {
+                    Observed::Online
+                } else {
+                    Observed::Offline
+                },
+                free: None,
+            }
+        })
+        .collect())
 }
 
 /// 启动时接入的结果。
@@ -266,6 +367,54 @@ mod tests {
         let attached = attach_all(&meta, &drivers).unwrap();
         assert_eq!(attached.stores.len(), 2);
         assert!(attached.problems.is_empty());
+    }
+
+    #[test]
+    fn tags_and_intent_persist_and_feed_the_view() {
+        let (meta, drivers, clock) = setup();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let ra = add(
+            &meta,
+            &drivers,
+            &clock,
+            "a",
+            "local-dir",
+            dir_config(a.path()),
+        )
+        .unwrap();
+        add(
+            &meta,
+            &drivers,
+            &clock,
+            "b",
+            "local-dir",
+            dir_config(b.path()),
+        )
+        .unwrap();
+        let tags: Tags = [("media".to_string(), "ssd".to_string())].into();
+        set_tags(&meta, "a", &tags).unwrap();
+        set_intent(&meta, "b", Intent::Draining).unwrap();
+        assert!(set_tags(&meta, "nope", &tags).is_err());
+        let bad: Tags = [("a=b".to_string(), "x".to_string())].into();
+        assert!(set_tags(&meta, "a", &bad).is_err());
+
+        let listed = list(&meta).unwrap();
+        assert_eq!(listed[0].tags, tags);
+        assert_eq!(listed[1].intent, Intent::Draining);
+
+        // 拔掉 a 所在的目录的标记：接入失败，视图里是离线。
+        std::fs::remove_file(a.path().join(".location")).unwrap();
+        let attached = attach_all(&meta, &drivers).unwrap();
+        let view = view(&meta, &attached).unwrap();
+        let va = view.iter().find(|l| l.id == ra.id).unwrap();
+        assert_eq!(va.observed, Observed::Offline);
+        assert_eq!(va.tags, tags);
+        let vb = view.iter().find(|l| l.name == "b").unwrap();
+        assert_eq!(
+            (vb.observed, vb.intent),
+            (Observed::Online, Intent::Draining)
+        );
     }
 
     #[test]

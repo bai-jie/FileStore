@@ -12,6 +12,8 @@ use filestore_core::clock::SystemClock;
 use filestore_core::data::{BlobId, DataLayer, Options};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
+use filestore_core::placement::{Intent, Locations};
+use filestore_core::policy_store::{self, StoredPolicy};
 use filestore_core::storage::{Config, builtin_drivers};
 
 const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
@@ -52,6 +54,14 @@ enum FsCommand {
     },
     /// 查看文件系统信息
     Info,
+    /// 设置放置策略：每个 object 存几份
+    Policy {
+        #[arg(long)]
+        copies: usize,
+        /// 分散条件：标签取值相同的位置至多放一份，例如 disk
+        #[arg(long)]
+        spread: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -67,6 +77,18 @@ enum LocationCommand {
     },
     /// 列出存储位置
     List,
+    /// 设置存储位置的标签（整体替换）或意图
+    Set {
+        name: String,
+        /// 标签，可重复，例如 --tag media=ssd；给出任何 --tag 或 --clear-tags 时整体替换
+        #[arg(long = "tag", value_name = "键=值")]
+        tags: Vec<String>,
+        #[arg(long)]
+        clear_tags: bool,
+        /// enabled、read-only、offline 或 draining
+        #[arg(long)]
+        intent: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -106,6 +128,8 @@ enum BlobCommand {
 enum MaintainCommand {
     /// 物理删除已到期的待删除 object
     Reclaim,
+    /// 让每个 object 的副本符合策略：补缺的，满足后清多余的
+    Reconcile,
 }
 
 type Failure = String;
@@ -126,13 +150,27 @@ fn open_layer(db: &Option<PathBuf>) -> Result<DataLayer, Failure> {
     for (name, reason) in &attached.problems {
         eprintln!("警告：存储位置 {name} 没有接入：{reason}");
     }
+    let view = locations::view(&meta, &attached).map_err(|e| e.to_string())?;
     DataLayer::new(
-        meta,
+        meta.clone(),
         attached.stores,
         Arc::new(SystemClock),
         Options::default(),
     )
+    .map(|l| {
+        l.with_policy(Arc::new(StoredPolicy(meta)))
+            .with_locations(Arc::new(FixedView(view)))
+    })
     .map_err(|e| e.to_string())
+}
+
+/// 这次进程里不会变的位置视图。
+struct FixedView(Vec<filestore_core::placement::LocationInfo>);
+
+impl Locations for FixedView {
+    fn locations(&self) -> Vec<filestore_core::placement::LocationInfo> {
+        self.0.clone()
+    }
 }
 
 fn blob_id(s: &str) -> Result<BlobId, Failure> {
@@ -158,6 +196,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 tile.map_or("未初始化".to_string(), |t| t.to_string())
             );
             println!("存储位置：{} 个", locs.len());
+            let p = policy_store::get(&meta).map_err(|e| e.to_string())?;
+            for r in &p.durable {
+                println!(
+                    "策略：{:?} 份，分散于 {}",
+                    r.count,
+                    r.spread.as_deref().unwrap_or("（不限）")
+                );
+            }
         }
         Command::Location(LocationCommand::Add {
             name,
@@ -179,8 +225,41 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Location(LocationCommand::List) => {
             let meta = open_meta(&cli.db, true)?;
             for r in locations::list(&meta).map_err(|e| e.to_string())? {
-                println!("{}  {}  {}", r.id, r.name, r.driver);
+                let tags: Vec<String> = r.tags.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                println!(
+                    "{}  {}  {}  {}  [{}]",
+                    r.id,
+                    r.name,
+                    r.driver,
+                    locations::intent_name(r.intent),
+                    tags.join(",")
+                );
             }
+        }
+        Command::Location(LocationCommand::Set {
+            name,
+            tags,
+            clear_tags,
+            intent,
+        }) => {
+            let meta = open_meta(&cli.db, true)?;
+            if clear_tags || !tags.is_empty() {
+                let mut map = filestore_core::placement::Tags::new();
+                for t in tags {
+                    let (k, v) = t.split_once('=').ok_or(format!("标签要写成 键=值：{t}"))?;
+                    map.insert(k.to_string(), v.to_string());
+                }
+                locations::set_tags(&meta, &name, &map).map_err(|e| e.to_string())?;
+            }
+            if let Some(i) = intent {
+                let i: Intent = locations::parse_intent(&i)
+                    .ok_or("意图只能是 enabled、read-only、offline、draining")?;
+                locations::set_intent(&meta, &name, i).map_err(|e| e.to_string())?;
+            }
+        }
+        Command::Fs(FsCommand::Policy { copies, spread }) => {
+            let meta = open_meta(&cli.db, true)?;
+            policy_store::set(&meta, copies, spread.as_deref()).map_err(|e| e.to_string())?;
         }
         Command::Blob(cmd) => {
             let layer = open_layer(&cli.db)?;
@@ -190,6 +269,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let layer = open_layer(&cli.db)?;
             let n = layer.reclaim().map_err(|e| e.to_string())?;
             println!("已回收 {n} 个 object");
+        }
+        Command::Maintain(MaintainCommand::Reconcile) => {
+            let layer = open_layer(&cli.db)?;
+            let r = layer.reconcile().map_err(|e| e.to_string())?;
+            println!(
+                "检查 {} 个 object：复制 {}，移除多余 {}，未满足 {}，出错 {}",
+                r.checked, r.copied, r.removed, r.unsatisfied, r.failed
+            );
         }
     }
     Ok(())

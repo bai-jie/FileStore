@@ -119,3 +119,90 @@ fn clear_errors_for_common_mistakes() {
     let out = run(&other, &["blob", "write", &id], Some(b"x"));
     assert!(!out.status.success());
 }
+
+fn count_objects(dir: &Path) -> usize {
+    fn walk(p: &Path, n: &mut usize) {
+        for e in std::fs::read_dir(p).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                walk(&e.path(), n);
+            } else {
+                *n += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    walk(&dir.join("objects"), &mut n);
+    n
+}
+
+#[test]
+fn replicas_follow_the_policy_and_survive_losing_a_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disks: Vec<_> = (0..2)
+        .map(|i| dir.path().join(format!("disk{i}")))
+        .collect();
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    for (i, d) in disks.iter().enumerate() {
+        std::fs::create_dir(d).unwrap();
+        ok(
+            &db,
+            &[
+                "location",
+                "add",
+                &format!("d{i}"),
+                "--driver",
+                "local-dir",
+                "-c",
+                &format!("path={}", d.display()),
+            ],
+            None,
+        );
+        ok(
+            &db,
+            &[
+                "location",
+                "set",
+                &format!("d{i}"),
+                "--tag",
+                &format!("disk={i}"),
+            ],
+            None,
+        );
+    }
+    assert!(ok(&db, &["location", "list"], None).contains("disk=1"));
+
+    // 默认一份。
+    let id = ok(&db, &["blob", "create"], None).trim().to_string();
+    let payload: Vec<u8> = (0..2500u32).map(|i| (i % 253) as u8).collect();
+    ok(&db, &["blob", "write", &id], Some(&payload));
+    let before: usize = disks.iter().map(|d| count_objects(d)).sum();
+    assert!(before >= 3);
+
+    // 改成两份分散在不同的盘，调和后每块盘上都有全部 object。
+    ok(
+        &db,
+        &["fs", "policy", "--copies", "2", "--spread", "disk"],
+        None,
+    );
+    let out = ok(&db, &["maintain", "reconcile"], None);
+    assert!(out.contains("未满足 0"), "{out}");
+    assert_eq!(count_objects(&disks[0]), before);
+    assert_eq!(count_objects(&disks[1]), before);
+
+    // 把一块盘的 object 全部删掉（模拟盘坏了又换了块空的）：读取回退到另一块盘，内容正确。
+    std::fs::remove_dir_all(disks[0].join("objects")).unwrap();
+    std::fs::create_dir(disks[0].join("objects")).unwrap();
+    let got = run(&db, &["blob", "read", &id], None);
+    assert!(
+        got.status.success(),
+        "{}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    assert_eq!(got.stdout, payload);
+
+    // 元数据仍然记着这些副本，调和器不会发现它们丢了：发现物理文件丢失是检查工具的事。
+    let out = ok(&db, &["maintain", "reconcile"], None);
+    assert!(out.contains("复制 0"), "{out}");
+}

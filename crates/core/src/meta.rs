@@ -58,7 +58,9 @@ CREATE TABLE IF NOT EXISTS locations(
     name TEXT NOT NULL UNIQUE,
     driver TEXT NOT NULL,
     config TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    tags TEXT NOT NULL DEFAULT '',
+    intent TEXT NOT NULL DEFAULT 'enabled'
 );
 CREATE TABLE IF NOT EXISTS gc_queue(
     object_id BLOB NOT NULL,
