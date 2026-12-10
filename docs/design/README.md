@@ -5,7 +5,7 @@
 - 总览
   - [layering.md](layering.md) — 三层划分与层间接口
 - 接口层
-  - （未设计）
+  - [interface-layer.md](interface-layer.md) — 文件系统与进程、CLI 需要的能力、待设计事项
 - 命名层
   - （未设计）
 - 数据层
