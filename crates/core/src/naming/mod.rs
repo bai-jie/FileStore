@@ -494,21 +494,42 @@ impl Fs {
     /// 刷出数据并写下修改时间。接口层在关闭文件和 fsync 时调用。
     pub fn flush(&self, ino: Ino) -> Result<(), FsError> {
         let (_, blob) = self.file_blob(ino)?;
-        self.data.flush(blob)?;
-        let pending = {
-            let mut open = self.open.lock().unwrap();
-            let t = open.get_mut(&ino).and_then(|s| s.dirty_time.take());
-            if open
-                .get(&ino)
-                .is_some_and(|s| s.count == 0 && s.dirty_time.is_none())
-            {
-                open.remove(&ino);
-            }
-            t
+        // 先取走待写的修改时间，和数据的提交放进同一个事务（少一次落盘）；失败则放回去。
+        let pending = self
+            .open
+            .lock()
+            .unwrap()
+            .get_mut(&ino)
+            .and_then(|s| s.dirty_time.take());
+        let result = match pending {
+            Some(t) => self
+                .data
+                .flush_with(
+                    blob,
+                    Some(&move |tx: &rusqlite::Transaction<'_>| {
+                        tx.execute(
+                            "UPDATE inodes SET mtime=MAX(mtime, ?1), ctime=MAX(ctime, ?1) WHERE ino=?2",
+                            params![t.0 as i64, ino as i64],
+                        )?;
+                        Ok(())
+                    }),
+                )
+                .map(|_| ()),
+            None => self.data.flush(blob),
         };
-        if let Some(t) = pending {
-            self.persist_time(ino, t)?;
+        let mut open = self.open.lock().unwrap();
+        if let (Err(_), Some(t)) = (&result, pending) {
+            let s = open.entry(ino).or_default();
+            s.dirty_time = Some(s.dirty_time.map_or(t, |d| d.max(t)));
         }
+        if open
+            .get(&ino)
+            .is_some_and(|s| s.count == 0 && s.dirty_time.is_none())
+        {
+            open.remove(&ino);
+        }
+        drop(open);
+        result?;
         Ok(())
     }
 

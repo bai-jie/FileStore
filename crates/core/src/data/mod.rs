@@ -202,15 +202,21 @@ impl DataLayer {
     // ---- blob 的生命周期 ----
 
     pub fn create(&self) -> Result<BlobId, DataError> {
-        let id = BlobId(random16());
-        let now = ts(self.clock.now());
         self.meta.with(|c| {
-            c.execute(
-                "INSERT INTO blobs(blob_id, length, created_at) VALUES(?1, 0, ?2)",
-                params![id.0.as_slice(), now],
-            )?;
-            Ok(())
-        })?;
+            let tx = c.transaction()?;
+            let id = self.create_in(&tx)?;
+            tx.commit()?;
+            Ok(id)
+        })
+    }
+
+    /// 在调用方的事务里创建 blob，让上层把 blob 和引用它的记录放进同一次提交。
+    pub fn create_in(&self, tx: &Transaction<'_>) -> Result<BlobId, DataError> {
+        let id = BlobId(random16());
+        tx.execute(
+            "INSERT INTO blobs(blob_id, length, created_at) VALUES(?1, 0, ?2)",
+            params![id.0.as_slice(), ts(self.clock.now())],
+        )?;
         Ok(id)
     }
 
@@ -525,6 +531,12 @@ impl DataLayer {
     /// 脏缓冲。失败时数据退回脏缓冲（在新写入之下），可以重试；已经写入存储位置的
     /// object 由待删除表里的登记兜底回收。
     pub fn flush(&self, id: BlobId) -> Result<(), DataError> {
+        self.flush_with(id, None).map(|_| ())
+    }
+
+    /// 同 [`flush`](Self::flush)，并让 `extra` 与切换元数据在同一次提交里执行，省一次落盘。
+    /// 没有要刷出的数据时 `extra` 单独在一个事务里执行。返回 `extra` 是否已执行。
+    pub fn flush_with(&self, id: BlobId, extra: Option<&CommitHook>) -> Result<bool, DataError> {
         let blob = self.blob(id)?;
         let _gate = blob.gate.lock().unwrap();
         let (taken, length) = {
@@ -533,13 +545,23 @@ impl DataLayer {
                 return Err(DataError::BlobNotFound);
             }
             if st.dirty.is_empty() {
-                return Ok(());
+                drop(st);
+                if let Some(f) = extra {
+                    self.meta.with(|c| {
+                        let tx = c.transaction()?;
+                        f(&tx)?;
+                        tx.commit()?;
+                        Ok(())
+                    })?;
+                    return Ok(true);
+                }
+                return Ok(false);
             }
             let taken = Arc::new(std::mem::take(&mut st.dirty));
             st.flushing = Some(taken.clone());
             (taken, st.length)
         };
-        match self.flush_taken(id, &taken, length) {
+        match self.flush_taken(id, &taken, length, extra) {
             Ok(touched) => {
                 {
                     let mut st = blob.state.lock().unwrap();
@@ -551,7 +573,7 @@ impl DataLayer {
                 for tile in touched {
                     let _ = self.compact_tile(id, tile, false);
                 }
-                Ok(())
+                Ok(extra.is_some())
             }
             Err(e) => {
                 let mut st = blob.state.lock().unwrap();
@@ -576,6 +598,7 @@ impl DataLayer {
         id: BlobId,
         taken: &Extents,
         length: u64,
+        extra: Option<&CommitHook>,
     ) -> Result<BTreeSet<u64>, DataError> {
         let mut uploaded = Vec::new();
         for (start, data) in taken.iter() {
@@ -620,6 +643,9 @@ impl DataLayer {
                 "UPDATE blobs SET length=?1 WHERE blob_id=?2",
                 params![length as i64, id.0.as_slice()],
             )?;
+            if let Some(f) = extra {
+                f(&tx)?;
+            }
             tx.commit()?;
             Ok(())
         })?;
@@ -941,6 +967,9 @@ impl DataLayer {
         }
     }
 }
+
+/// 和刷出同一次提交里执行的附加操作。
+pub type CommitHook = dyn Fn(&Transaction<'_>) -> Result<(), DataError>;
 
 /// 默认的位置视图：给定的位置全部启用、在线、没有标签。
 struct AllOnline(Vec<LocationId>);

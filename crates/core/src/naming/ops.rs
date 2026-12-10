@@ -107,12 +107,6 @@ impl Fs {
         rdev: u32,
     ) -> Result<Attr, FsError> {
         check_name(name)?;
-        // 先在数据层创建 blob，再把它写进 inode；中间失败时尽量删掉。
-        let blob = if kind == Kind::File {
-            Some(self.data.create()?)
-        } else {
-            None
-        };
         let now = self.now();
         let result = self.txn(|tx| {
             let dir = require_dir(tx, parent)?;
@@ -125,6 +119,12 @@ impl Fs {
             if dentry(tx, parent, name)?.is_some() {
                 return Err(FsError::Exists);
             }
+            // blob 和引用它的 inode 在同一次提交里创建，失败时一起回滚。
+            let blob = if kind == Kind::File {
+                Some(self.data.create_in(tx)?)
+            } else {
+                None
+            };
             let setgid = dir.mode & 0o2000 != 0;
             let gid = if setgid { dir.gid } else { ctx.gid };
             let mut mode = if kind == Kind::Symlink { 0o777 } else { mode & !umask & 0o7777 };
@@ -159,15 +159,7 @@ impl Fs {
             touch_dir(tx, parent, now)?;
             require(tx, ino)
         });
-        match result {
-            Ok(node) => self.attr_of(&node),
-            Err(e) => {
-                if let Some(b) = blob {
-                    let _ = self.data.delete(b);
-                }
-                Err(e)
-            }
-        }
+        self.attr_of(&result?)
     }
 
     /// 创建特殊文件（管道、套接字、字符设备、块设备）。设备文件需要超级用户。

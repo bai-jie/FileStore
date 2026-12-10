@@ -6,7 +6,7 @@
 //!   .location                  身份标记，内容是 location_id
 //!   .lock                      独占锁文件
 //!   incoming/                  写入中、尚未放到最终位置的文件
-//!   objects/ab/cd/<object_id>  object 文件
+//!   objects/ab/<object_id>     object 文件
 //! ```
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -93,11 +93,36 @@ fn classify(e: &io::Error) -> StorageError {
     }
 }
 
+/// 创建目录（含上级）。新建出来的每一级都要把它的名字写进上一级并落盘，
+/// 否则崩溃后新目录里已经落盘的 object 会因为目录项丢失而找不到。
 fn make_dir(path: &Path) -> io::Result<()> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(DIR_MODE)
-        .create(path)
+    if path.is_dir() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() || p.is_dir() {
+            break;
+        }
+        missing.push(p);
+        cur = p.parent();
+    }
+    for p in missing.iter().rev() {
+        match DirBuilder::new().mode(DIR_MODE).create(p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+        if let Some(parent) = p.parent() {
+            sync_dir(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
@@ -260,11 +285,7 @@ impl LocalStore {
 
     fn object_path(&self, id: ObjectId) -> PathBuf {
         let h = hex(&id.0);
-        self.root
-            .join("objects")
-            .join(&h[0..2])
-            .join(&h[2..4])
-            .join(&h)
+        self.root.join("objects").join(&h[0..2]).join(&h)
     }
 }
 
@@ -453,7 +474,7 @@ mod tests {
         s.put(oid(0xab), b"hello").unwrap();
         assert_eq!(s.get(oid(0xab)).unwrap(), b"hello");
         let name = hex(&[0xab; 16]);
-        let path = dir.path().join("objects").join("ab").join("ab").join(&name);
+        let path = dir.path().join("objects").join("ab").join(&name);
         assert!(path.is_file(), "{path:?}");
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
