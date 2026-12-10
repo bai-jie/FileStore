@@ -41,6 +41,8 @@ impl World {
             vec![(LocationId([1; 16]), store.clone() as Arc<dyn ObjectStore>)];
         let options = Options {
             max_object_size: 6,
+            max_dirty_per_blob: u64::MAX,
+            max_dirty_total: u64::MAX,
             ..Options::default()
         };
         let data = Arc::new(

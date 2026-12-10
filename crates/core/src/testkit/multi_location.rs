@@ -81,6 +81,9 @@ impl Multi {
             max_object_size: 6,
             compact_slice_threshold: usize::MAX,
             compact_garbage_ratio: 2.0,
+            // 模型假定没刷出的写入留在缓冲里，所以关掉自动刷出。
+            max_dirty_per_blob: u64::MAX,
+            max_dirty_total: u64::MAX,
             lease,
             gc_grace,
         };

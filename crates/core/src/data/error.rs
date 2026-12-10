@@ -18,6 +18,8 @@ pub enum DataError {
     Meta(String),
     /// 没有配置任何存储位置。
     NoLocation,
+    /// 内存里还没刷出的数据太多，刷出又没能成功，暂时不再接受写入。
+    BufferFull,
 }
 
 impl fmt::Display for DataError {
@@ -30,6 +32,7 @@ impl fmt::Display for DataError {
             Self::Storage(e) => write!(f, "存储层错误：{e}"),
             Self::Meta(m) => write!(f, "元数据库错误：{m}"),
             Self::NoLocation => write!(f, "没有可用的存储位置"),
+            Self::BufferFull => write!(f, "未刷出的数据太多，刷出失败，暂不接受写入"),
         }
     }
 }

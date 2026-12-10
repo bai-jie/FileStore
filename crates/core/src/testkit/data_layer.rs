@@ -136,6 +136,9 @@ impl Env {
             compact_slice_threshold: threshold,
             // 阈值取最大值表示关闭自动整理：占比条件也一并关掉。
             compact_garbage_ratio: if threshold == usize::MAX { 2.0 } else { 0.5 },
+            // 模型假定没刷出的写入留在缓冲里，所以关掉自动刷出。
+            max_dirty_per_blob: u64::MAX,
+            max_dirty_total: u64::MAX,
             ..Options::default()
         };
         DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options).unwrap()
@@ -850,5 +853,164 @@ mod tests {
         env.control().remove_directly(oid);
         env.store.put(oid, &[9, 9, 9]).unwrap();
         assert_eq!(env.layer.read_at(id, 0, 3), Err(DataError::Corrupt(oid)));
+    }
+}
+
+#[cfg(test)]
+mod backpressure {
+    use super::*;
+
+    fn layer_with(per_blob: u64, total: u64) -> (Env, DataLayer) {
+        let env = Env::with_compact_threshold(usize::MAX);
+        let stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = vec![(
+            LocationId([1; 16]),
+            env.store.clone() as Arc<dyn ObjectStore>,
+        )];
+        let options = Options {
+            max_object_size: MAX_OBJECT_SIZE,
+            compact_slice_threshold: usize::MAX,
+            compact_garbage_ratio: 2.0,
+            max_dirty_per_blob: per_blob,
+            max_dirty_total: total,
+            ..Options::default()
+        };
+        let layer = DataLayer::new(
+            env.meta.clone(),
+            stores,
+            Arc::new(env.clock.clone()),
+            options,
+        )
+        .unwrap();
+        (env, layer)
+    }
+
+    #[test]
+    fn a_big_sequential_write_is_flushed_along_the_way_and_reads_back() {
+        let (_env, layer) = layer_with(100, u64::MAX);
+        let id = layer.create().unwrap();
+        let mut want = Vec::new();
+        let mut peak = 0;
+        for i in 0..200u32 {
+            let chunk: Vec<u8> = (0..10).map(|j| (i * 10 + j) as u8).collect();
+            layer.write_at(id, want.len() as u64, &chunk).unwrap();
+            want.extend_from_slice(&chunk);
+            peak = peak.max(layer.dirty_bytes());
+        }
+        assert!(peak <= 110, "缓冲应被限制在软上限附近，实际峰值 {peak}");
+        assert_eq!(layer.read_at(id, 0, 3000).unwrap(), want);
+        layer.flush(id).unwrap();
+        assert_eq!(layer.dirty_bytes(), 0);
+        assert_eq!(layer.read_at(id, 0, 3000).unwrap(), want);
+    }
+
+    #[test]
+    fn the_total_limit_flushes_the_largest_buffer_across_blobs() {
+        let (_env, layer) = layer_with(u64::MAX, 100);
+        let ids: Vec<_> = (0..5).map(|_| layer.create().unwrap()).collect();
+        let mut peak = 0;
+        for round in 0..20u8 {
+            for (n, id) in ids.iter().enumerate() {
+                layer
+                    .write_at(*id, round as u64 * 8, &[n as u8 + round; 8])
+                    .unwrap();
+                peak = peak.max(layer.dirty_bytes());
+            }
+        }
+        assert!(peak <= 108, "总量应被限制在上限附近，实际峰值 {peak}");
+        for (n, id) in ids.iter().enumerate() {
+            let got = layer.read_at(*id, 0, 200).unwrap();
+            assert_eq!(got.len(), 160);
+            assert_eq!(got[8 * 19], n as u8 + 19);
+        }
+    }
+
+    #[test]
+    fn when_flushing_keeps_failing_writes_are_refused_instead_of_growing_memory() {
+        let (env, layer) = layer_with(50, u64::MAX);
+        let id = layer.create().unwrap();
+        env.control()
+            .fail_next(Op::Put, StorageError::Transient("x".into()), 1000);
+        let mut accepted = 0u64;
+        let mut refused = false;
+        for i in 0..100u64 {
+            match layer.write_at(id, i * 10, &[7; 10]) {
+                Ok(()) => accepted += 10,
+                Err(DataError::BufferFull) => {
+                    refused = true;
+                    break;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(refused, "应该在缓冲到硬上限后拒绝写入");
+        assert!(
+            (100..=120).contains(&layer.dirty_bytes()),
+            "{}",
+            layer.dirty_bytes()
+        );
+        // 被接受的数据没有丢，存储恢复之后可以刷出。
+        env.control().clear_failures();
+        layer.flush(id).unwrap();
+        assert_eq!(
+            layer.read_at(id, 0, 2000).unwrap(),
+            vec![7; accepted as usize]
+        );
+        layer.write_at(id, accepted, &[8; 10]).unwrap();
+    }
+
+    /// 小上限下多个线程同时写：写入线程自己触发刷出和等待，内容仍然正确，记账最后归零。
+    #[test]
+    fn concurrent_writers_under_tiny_limits_stay_correct() {
+        let (_env, layer) = layer_with(40, 120);
+        let ids: Vec<_> = (0..4).map(|_| layer.create().unwrap()).collect();
+        let layer = &layer;
+        std::thread::scope(|s| {
+            for (n, id) in ids.iter().enumerate() {
+                s.spawn(move || {
+                    for i in 0..60u64 {
+                        layer
+                            .write_at(*id, i * 7, &[(n as u8) * 50 + (i % 40) as u8; 7])
+                            .unwrap();
+                        if i % 9 == 0 {
+                            let got = layer.read_at(*id, i * 7, 7).unwrap();
+                            assert_eq!(got, vec![(n as u8) * 50 + (i % 40) as u8; 7]);
+                        }
+                    }
+                });
+            }
+        });
+        for (n, id) in ids.iter().enumerate() {
+            layer.flush(*id).unwrap();
+            let got = layer.read_at(*id, 0, 1000).unwrap();
+            assert_eq!(got.len(), 420);
+            for i in 0..60usize {
+                assert_eq!(got[i * 7], (n as u8) * 50 + (i % 40) as u8);
+            }
+        }
+        assert_eq!(layer.dirty_bytes(), 0);
+    }
+
+    #[test]
+    fn accounting_returns_to_zero_after_truncate_delete_and_failed_flushes() {
+        let (env, layer) = layer_with(u64::MAX, u64::MAX);
+        let a = layer.create().unwrap();
+        let b = layer.create().unwrap();
+        layer.write_at(a, 0, &[1; 40]).unwrap();
+        layer.write_at(b, 0, &[2; 30]).unwrap();
+        assert_eq!(layer.dirty_bytes(), 70);
+        layer.truncate(a, 10).unwrap();
+        assert_eq!(layer.dirty_bytes(), 40);
+        env.control()
+            .fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+        assert!(layer.flush(b).is_err());
+        assert_eq!(
+            layer.dirty_bytes(),
+            40,
+            "失败的刷出把数据退回缓冲，总量不变"
+        );
+        layer.delete(b).unwrap();
+        assert_eq!(layer.dirty_bytes(), 10);
+        layer.flush(a).unwrap();
+        assert_eq!(layer.dirty_bytes(), 0);
     }
 }

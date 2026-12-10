@@ -73,6 +73,10 @@ pub struct Options {
     pub compact_slice_threshold: usize,
     /// 一个 tile 内被遮蔽或截掉的字节占比达到这个值就值得整理。
     pub compact_garbage_ratio: f64,
+    /// 一个 blob 的脏缓冲达到这个字节数，写入的线程就把它刷出去；达到两倍而刷出又失败时拒绝写入。
+    pub max_dirty_per_blob: u64,
+    /// 所有 blob 的未提交数据总和超过这个字节数，写入的线程先刷出最大的缓冲、必要时等待。
+    pub max_dirty_total: u64,
 }
 
 impl Default for Options {
@@ -84,6 +88,8 @@ impl Default for Options {
             gc_grace: Duration::from_secs(5 * 60),
             compact_slice_threshold: 16,
             compact_garbage_ratio: 0.5,
+            max_dirty_per_blob: 32 << 20,
+            max_dirty_total: 256 << 20,
         }
     }
 }
@@ -101,6 +107,8 @@ struct BlobState {
     flushing: Option<Arc<Extents>>,
     /// 已被 `delete` 删除。持有旧句柄、刚拿到锁的调用据此返回“不存在”。
     deleted: bool,
+    /// 已经计入全局未提交总量的字节数（脏缓冲加刷出中缓冲）。
+    accounted: u64,
 }
 
 /// 一个 blob 在内存里的全部状态。
@@ -122,6 +130,9 @@ pub struct DataLayer {
     tile_size: u64,
     options: Options,
     blobs: Mutex<HashMap<BlobId, Arc<Blob>>>,
+    /// 所有 blob 里未提交的数据总字节数；减少时通知等待的写入者。
+    dirty_total: Mutex<u64>,
+    dirty_drained: std::sync::Condvar,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
     #[cfg(test)]
     pub(crate) after_compact_upload: Mutex<Option<TestHook>>,
@@ -158,6 +169,8 @@ impl DataLayer {
             tile_size,
             options,
             blobs: Mutex::default(),
+            dirty_total: Mutex::new(0),
+            dirty_drained: std::sync::Condvar::new(),
             #[cfg(test)]
             after_compact_upload: Mutex::new(None),
         })
@@ -222,6 +235,7 @@ impl DataLayer {
             st.deleted = true;
             st.dirty.clear();
             st.flushing = None;
+            self.account(&mut st);
         }
         let now = self.clock.now();
         let grace = self.options.gc_grace;
@@ -263,14 +277,106 @@ impl DataLayer {
     }
 
     pub fn write_at(&self, id: BlobId, offset: u64, data: &[u8]) -> Result<(), DataError> {
-        let blob = self.blob(id)?;
-        let mut st = blob.state.lock().unwrap();
-        if st.deleted {
-            return Err(DataError::BlobNotFound);
+        self.admit(id)?;
+        {
+            let blob = self.blob(id)?;
+            let mut st = blob.state.lock().unwrap();
+            if st.deleted {
+                return Err(DataError::BlobNotFound);
+            }
+            st.dirty.write(offset, data);
+            st.length = st.length.max(offset + data.len() as u64);
+            self.account(&mut st);
         }
-        st.dirty.write(offset, data);
-        st.length = st.length.max(offset + data.len() as u64);
+        self.relieve(id)
+    }
+
+    /// 当前所有 blob 里还没提交的数据总字节数。
+    pub fn dirty_bytes(&self) -> u64 {
+        *self.dirty_total.lock().unwrap()
+    }
+
+    /// 把这个 blob 当前的未提交字节数记进全局总量。调用时持有它的状态锁。
+    fn account(&self, st: &mut BlobState) {
+        let now = st.dirty.bytes() + st.flushing.as_ref().map_or(0, |f| f.bytes());
+        let mut total = self.dirty_total.lock().unwrap();
+        *total = *total - st.accounted + now;
+        let shrank = now < st.accounted;
+        st.accounted = now;
+        drop(total);
+        if shrank {
+            self.dirty_drained.notify_all();
+        }
+    }
+
+    /// 写入之前：这个 blob 的脏缓冲已经超过硬上限（软上限的两倍）说明刷出一直没成功，
+    /// 再试一次，仍然超限就拒绝写入，避免内存无限增长。
+    fn admit(&self, id: BlobId) -> Result<(), DataError> {
+        let hard = self.options.max_dirty_per_blob.saturating_mul(2);
+        let over = |b: &Blob| b.state.lock().unwrap().dirty.bytes() >= hard;
+        let blob = self.blob(id)?;
+        if over(&blob) {
+            let _ = self.flush(id);
+            if over(&blob) {
+                return Err(DataError::BufferFull);
+            }
+        }
         Ok(())
+    }
+
+    /// 写入之后：这个 blob 的缓冲达到软上限就刷出；全局总量超限就先刷出最大的缓冲，
+    /// 还不够就等其他线程的刷出完成。刷出失败不让这次写入失败（数据还在缓冲里），
+    /// 由 `admit` 在缓冲继续增长到硬上限时拒绝。
+    fn relieve(&self, id: BlobId) -> Result<(), DataError> {
+        let blob = self.blob(id)?;
+        if blob.state.lock().unwrap().dirty.bytes() >= self.options.max_dirty_per_blob {
+            let _ = self.flush(id);
+        }
+        let limit = self.options.max_dirty_total;
+        let mut flush_failed = false;
+        for _ in 0..8 {
+            if self.dirty_bytes() <= limit {
+                return Ok(());
+            }
+            match self.largest_dirty() {
+                Some(big) => {
+                    if self.flush(big).is_err() {
+                        flush_failed = true;
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        let mut total = self.dirty_total.lock().unwrap();
+        // 刷出失败时等也没有用，不拖慢写入；否则剩下的是别的线程正在刷出的数据，等它们提交。
+        if !flush_failed {
+            total = self
+                .dirty_drained
+                .wait_timeout_while(total, Duration::from_secs(5), |t| *t > limit)
+                .unwrap()
+                .0;
+        }
+        if *total > limit.saturating_mul(2) {
+            return Err(DataError::BufferFull);
+        }
+        Ok(())
+    }
+
+    /// 脏缓冲（不含刷出中的）最大的 blob。
+    fn largest_dirty(&self) -> Option<BlobId> {
+        let all: Vec<(BlobId, Arc<Blob>)> = self
+            .blobs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        all.into_iter()
+            .map(|(id, b)| (b.state.lock().unwrap().dirty.bytes(), id))
+            .filter(|(n, _)| *n > 0)
+            .max()
+            .map(|(_, id)| id)
     }
 
     /// 读 `[offset, offset+len)`，超出 blob 长度的部分不返回；起点不小于长度时返回空。
@@ -379,6 +485,7 @@ impl DataLayer {
         })?;
         st.dirty.truncate(new_len);
         st.length = new_len;
+        self.account(&mut st);
         Ok(())
     }
 
@@ -404,7 +511,11 @@ impl DataLayer {
         };
         match self.flush_taken(id, &taken, length) {
             Ok(touched) => {
-                blob.state.lock().unwrap().flushing = None;
+                {
+                    let mut st = blob.state.lock().unwrap();
+                    st.flushing = None;
+                    self.account(&mut st);
+                }
                 // 刷出之后 slice 堆积的 tile 马上整理（这是刷出串行位置里的同步整理）；
                 // 整理失败不影响这次刷出，留给之后的维护。
                 for tile in touched {
@@ -423,6 +534,7 @@ impl DataLayer {
                     }
                     st.dirty = merged;
                 }
+                self.account(&mut st);
                 Err(e)
             }
         }
@@ -561,6 +673,7 @@ impl DataLayer {
                 dirty: Extents::default(),
                 flushing: None,
                 deleted: false,
+                accounted: 0,
             }),
             gate: Mutex::new(()),
         });

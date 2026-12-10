@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Extents {
     map: BTreeMap<u64, Vec<u8>>,
+    /// 所有区间的字节数之和，随修改维护，用来按内存占用限制缓冲。
+    bytes: u64,
 }
 
 impl Extents {
@@ -14,6 +16,12 @@ impl Extents {
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.bytes = 0;
+    }
+
+    /// 缓冲占用的字节数。
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// 写入一段数据，与已有的重叠或相邻的区间合并。
@@ -22,6 +30,30 @@ impl Extents {
             return;
         }
         let end = offset + data.len() as u64;
+        // 快速路径：落在（或紧接着延长）前一个区间里，原地修改。顺序写大文件时每次写入
+        // 只拷贝新数据，不重新拷贝整个区间。
+        let prev = self
+            .map
+            .range(..=offset)
+            .next_back()
+            .map(|(s, v)| (*s, *s + v.len() as u64));
+        if let Some((start, v_end)) = prev
+            && v_end >= offset
+        {
+            let grows = end > v_end;
+            // 区间互不相邻，延长后若够到下一个区间就要合并，走通用路径。
+            let blocked = grows && self.map.range(v_end + 1..=end).next().is_some();
+            if !blocked {
+                let v = self.map.get_mut(&start).unwrap();
+                if grows {
+                    self.bytes += end - v_end;
+                    v.resize((end - start) as usize, 0);
+                }
+                let at = (offset - start) as usize;
+                v[at..at + data.len()].copy_from_slice(data);
+                return;
+            }
+        }
         // 区间互不重叠，起点和终点都有序，所以从右往左碰到第一个够不着的就可以停。
         let touching: Vec<u64> = self
             .map
@@ -38,11 +70,13 @@ impl Extents {
         let mut merged = vec![0u8; (new_end - new_start) as usize];
         for start in &touching {
             let v = self.map.remove(start).unwrap();
+            self.bytes -= v.len() as u64;
             let at = (*start - new_start) as usize;
             merged[at..at + v.len()].copy_from_slice(&v);
         }
         let at = (offset - new_start) as usize;
         merged[at..at + data.len()].copy_from_slice(data);
+        self.bytes += merged.len() as u64;
         self.map.insert(new_start, merged);
     }
 
@@ -50,11 +84,14 @@ impl Extents {
     pub fn truncate(&mut self, len: u64) {
         let doomed: Vec<u64> = self.map.range(len..).map(|(s, _)| *s).collect();
         for s in doomed {
-            self.map.remove(&s);
+            if let Some(v) = self.map.remove(&s) {
+                self.bytes -= v.len() as u64;
+            }
         }
         if let Some((&start, v)) = self.map.range_mut(..len).next_back() {
             let keep = len.saturating_sub(start) as usize;
             if keep < v.len() {
+                self.bytes -= (v.len() - keep) as u64;
                 v.truncate(keep);
             }
         }
@@ -131,6 +168,51 @@ mod tests {
     }
 
     proptest! {
+        /// 任意写入和截断之后：字节数记账正确，区间互不重叠也不相邻，内容等于逐字节的参照数组。
+        #[test]
+        fn accounting_and_shape_survive_writes_and_truncates(
+            ops in prop::collection::vec(
+                prop_oneof![
+                    4 => (0u64..60, prop::collection::vec(any::<u8>(), 1..16)).prop_map(|(o, d)| (true, o, d)),
+                    1 => (0u64..70).prop_map(|l| (false, l, vec![])),
+                ],
+                0..40,
+            )
+        ) {
+            let mut e = Extents::default();
+            let mut model: Vec<Option<u8>> = vec![None; 100];
+            for (is_write, a, data) in ops {
+                if is_write {
+                    e.write(a, &data);
+                    for (i, b) in data.iter().enumerate() {
+                        model[a as usize + i] = Some(*b);
+                    }
+                } else {
+                    e.truncate(a);
+                    for slot in model.iter_mut().skip(a as usize) {
+                        *slot = None;
+                    }
+                }
+                let sum: u64 = e.map.values().map(|v| v.len() as u64).sum();
+                prop_assert_eq!(e.bytes(), sum);
+                let mut prev_end: Option<u64> = None;
+                for (start, v) in &e.map {
+                    prop_assert!(!v.is_empty());
+                    if let Some(pe) = prev_end {
+                        prop_assert!(*start > pe, "区间重叠或相邻");
+                    }
+                    prev_end = Some(*start + v.len() as u64);
+                }
+                let mut got: Vec<Option<u8>> = vec![None; 100];
+                for (start, v) in &e.map {
+                    for (i, b) in v.iter().enumerate() {
+                        got[*start as usize + i] = Some(*b);
+                    }
+                }
+                prop_assert_eq!(got, model.clone());
+            }
+        }
+
         /// 先裁剪再叠加，等于直接叠加到同一段范围上。
         #[test]
         fn clip_then_overlay_equals_overlay(
