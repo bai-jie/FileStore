@@ -130,6 +130,12 @@ enum MaintainCommand {
     Reclaim,
     /// 让每个 object 的副本符合策略：补缺的，满足后清多余的
     Reconcile,
+    /// 逐个副本核对大小和校验和，找出丢失和损坏的副本
+    Check {
+        /// 移除有问题的副本记录（另有好副本时才移除），之后调和会补回来
+        #[arg(long)]
+        repair: bool,
+    },
 }
 
 type Failure = String;
@@ -269,6 +275,28 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let layer = open_layer(&cli.db)?;
             let n = layer.reclaim().map_err(|e| e.to_string())?;
             println!("已回收 {n} 个 object");
+        }
+        Command::Maintain(MaintainCommand::Check { repair }) => {
+            let layer = open_layer(&cli.db)?;
+            let r = layer.check(repair).map_err(|e| e.to_string())?;
+            println!(
+                "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已移除记录 {}",
+                r.checked,
+                r.missing.len(),
+                r.corrupt.len(),
+                r.unreachable,
+                r.lost.len(),
+                r.repaired
+            );
+            for (o, l) in r.missing.iter().chain(r.corrupt.iter()) {
+                println!("  有问题的副本：object {o} 位置 {l}");
+            }
+            for o in &r.lost {
+                println!("  已丢失：object {o}");
+            }
+            if !r.lost.is_empty() {
+                return Err("有 object 的所有副本都已丢失".into());
+            }
         }
         Command::Maintain(MaintainCommand::Reconcile) => {
             let layer = open_layer(&cli.db)?;

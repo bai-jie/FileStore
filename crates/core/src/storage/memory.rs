@@ -108,6 +108,14 @@ impl Control {
         self.disk.lock().objects.contains_key(&id)
     }
 
+    /// 直接改写一个已有 object 的内容，用来模拟位置里的文件损坏。
+    pub fn overwrite_directly(&self, id: ObjectId, data: Vec<u8>) {
+        let mut st = self.disk.lock();
+        if let Some(old) = st.objects.insert(id, data.clone()) {
+            st.used = st.used - old.len() as u64 + data.len() as u64;
+        }
+    }
+
     /// 直接取走一个 object，不经过接口，用来模拟位置里的文件被手工删掉。
     pub fn remove_directly(&self, id: ObjectId) -> bool {
         let mut st = self.disk.lock();

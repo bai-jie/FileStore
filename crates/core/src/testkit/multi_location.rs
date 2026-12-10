@@ -438,3 +438,85 @@ proptest! {
         run(&steps).map_err(TestCaseError::fail)?;
     }
 }
+
+#[test]
+fn check_finds_missing_and_corrupt_replicas_and_repair_plus_reconcile_restores_them() {
+    let m = Multi::new(3, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"0123456789abcdef0123").unwrap();
+    m.layer.flush(id).unwrap();
+    let clean = m.layer.check(false).unwrap();
+    assert_eq!(
+        (clean.missing.len(), clean.corrupt.len(), clean.lost.len()),
+        (0, 0, 0)
+    );
+    assert!(clean.checked >= 6);
+
+    // 一个副本的文件消失，另一个 object 的一份副本内容被改坏。
+    let reps = m.replicas();
+    let mut it = reps.iter();
+    let (o1, l1) = it.next().unwrap();
+    let (o2, l2) = it.next().unwrap();
+    let a = *l1.iter().next().unwrap();
+    let b = *l2.iter().next().unwrap();
+    assert!(m.controls[a.0[0] as usize - 1].remove_directly(*o1));
+    m.controls[b.0[0] as usize - 1].overwrite_directly(*o2, b"garbage".to_vec());
+
+    let found = m.layer.check(false).unwrap();
+    assert_eq!(found.missing, vec![(*o1, a)]);
+    assert_eq!(found.corrupt, vec![(*o2, b)]);
+    assert!(found.lost.is_empty());
+    assert_eq!(found.repaired, 0);
+    // 内容读取仍然正确（回退到好的副本）。
+    assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdef0123");
+
+    let fixed = m.layer.check(true).unwrap();
+    assert_eq!(fixed.repaired, 2);
+    // 损坏的旧文件还留在原位置时，调和器不会把它当成新副本；回收之后再补。
+    for _ in 0..3 {
+        m.layer.reconcile().unwrap();
+        m.reclaim_everything();
+    }
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+    m.check_consistent().unwrap();
+    let again = m.layer.check(false).unwrap();
+    assert_eq!((again.missing.len(), again.corrupt.len()), (0, 0));
+    assert_eq!(m.layer.read_at(id, 0, 20).unwrap(), b"0123456789abcdef0123");
+}
+
+#[test]
+fn check_reports_lost_objects_and_leaves_their_records_alone() {
+    let m = Multi::new(2, copies(1));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    let (o, locs) = m.replicas().into_iter().next().unwrap();
+    let l = *locs.iter().next().unwrap();
+    assert!(m.controls[l.0[0] as usize - 1].remove_directly(o));
+    let r = m.layer.check(true).unwrap();
+    assert_eq!(r.lost, vec![o]);
+    assert_eq!(r.repaired, 0);
+    assert_eq!(m.replicas()[&o].len(), 1);
+    assert!(matches!(
+        m.layer.read_at(id, 0, 6),
+        Err(DataError::ObjectUnavailable(_))
+    ));
+}
+
+#[test]
+fn check_does_not_call_an_object_lost_while_a_location_is_unreachable() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    let (o, _) = m.replicas().into_iter().next().unwrap();
+    assert!(m.controls[0].remove_directly(o));
+    m.set_offline(1, true);
+    let r = m.layer.check(true).unwrap();
+    assert!(r.lost.is_empty());
+    assert_eq!(
+        r.repaired, 0,
+        "唯一核对过的是坏的，另一份读不到，不能动记录"
+    );
+    assert!(r.unreachable >= 1);
+}

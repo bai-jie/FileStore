@@ -124,8 +124,17 @@ impl DataLayer {
         }
         match store.put(object, &data) {
             Ok(()) => {}
-            // 上一次复制写下了文件但没来得及提交：内容相同（object 不可变），接着提交。
-            Err(crate::storage::StorageError::AlreadyExists) => {}
+            // 上一次复制写下了文件但没来得及提交，或者这个位置上留着一份损坏的旧文件。
+            // 核对内容：相同就接着提交；不同就放弃，登记到期后由回收删掉，之后再复制。
+            Err(crate::storage::StorageError::AlreadyExists) => {
+                let same = store
+                    .get(object)
+                    .map(|d| d.len() as u64 == stored_size && crc32fast::hash(&d) == checksum)
+                    .unwrap_or(false);
+                if !same {
+                    return Err(DataError::Corrupt(object));
+                }
+            }
             Err(e) => return Err(DataError::Storage(e)),
         }
         self.meta.with(|c| {

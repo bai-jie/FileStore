@@ -4,6 +4,7 @@
 //! 读时解析 slice 遮蔽、截断、删除，以及最小的回收。没有整理、副本调和、缓存，
 //! 写入固定选第一个可用的存储位置。
 
+mod check;
 mod compact;
 mod error;
 mod extents;
@@ -26,6 +27,7 @@ use crate::placement::{
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
 
+pub use check::CheckReport;
 pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;
