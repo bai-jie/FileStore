@@ -501,6 +501,15 @@ mod tests {
         assert_eq!(second.get(oid(1)), Err(StorageError::Unavailable));
     }
 
+    proptest::proptest! {
+        #[test]
+        fn matches_the_reference_model(actions in crate::testkit::object_store::actions_strategy()) {
+            let (store, _) = MemoryStore::standalone(None);
+            crate::testkit::object_store::run_actions(&store, &actions)
+                .map_err(proptest::test_runner::TestCaseError::fail)?;
+        }
+    }
+
     #[test]
     fn driver_reports_its_info() {
         let info = MemoryDriver::new().info();
