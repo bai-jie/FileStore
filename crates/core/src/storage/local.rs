@@ -15,6 +15,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::util::{hex, parse_hex16, random16};
+
 use super::{
     Capabilities, Config, Driver, DriverInfo, Limits, LocationId, ObjectId, ObjectStore, Stat,
     StorageError,
@@ -91,22 +93,6 @@ fn classify(e: &io::Error) -> StorageError {
     }
 }
 
-fn hex(id: &[u8; 16]) -> String {
-    id.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn parse_hex(s: &str) -> Option<[u8; 16]> {
-    let s = s.trim();
-    if s.len() != 32 || !s.is_ascii() {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
 fn make_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new()
         .recursive(true)
@@ -169,12 +155,6 @@ fn probe_writable(root: &Path) -> io::Result<()> {
     })();
     let _ = fs::remove_dir_all(&dir);
     result
-}
-
-fn random16() -> [u8; 16] {
-    let mut b = [0u8; 16];
-    getrandom::fill(&mut b).expect("系统随机数不可用");
-    b
 }
 
 struct Inner {
@@ -246,7 +226,7 @@ impl LocalStore {
 
     fn read_identity(&self) -> Result<Option<LocationId>, StorageError> {
         match fs::read_to_string(self.marker()) {
-            Ok(s) => parse_hex(&s)
+            Ok(s) => parse_hex16(&s)
                 .map(|b| Some(LocationId(b)))
                 .ok_or_else(|| StorageError::NeedsAttention("身份标记内容无法识别".into())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {

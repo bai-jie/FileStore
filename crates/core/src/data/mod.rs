@@ -19,6 +19,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::clock::Clock;
 use crate::meta::Meta;
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
+use crate::util::random16;
 
 pub use error::DataError;
 use extents::Extents;
@@ -27,6 +28,13 @@ use resolve::{SliceSpan, resolve};
 /// blob 的 id：128 位随机数，由 [`DataLayer::create`] 生成。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlobId(pub [u8; 16]);
+
+impl BlobId {
+    /// 解析 32 个十六进制字符。
+    pub fn parse(s: &str) -> Option<BlobId> {
+        crate::util::parse_hex16(s).map(BlobId)
+    }
+}
 
 impl fmt::Display for BlobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -80,12 +88,6 @@ pub struct DataLayer {
     tile_size: u64,
     options: Options,
     blobs: Mutex<HashMap<BlobId, Arc<Mutex<BlobState>>>>,
-}
-
-fn random16() -> [u8; 16] {
-    let mut b = [0u8; 16];
-    getrandom::fill(&mut b).expect("系统随机数不可用");
-    b
 }
 
 fn ts(t: crate::clock::Timestamp) -> i64 {

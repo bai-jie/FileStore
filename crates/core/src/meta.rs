@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS replicas(
     expire_at INTEGER,
     PRIMARY KEY(object_id, location_id)
 );
+CREATE TABLE IF NOT EXISTS locations(
+    location_id BLOB PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    driver TEXT NOT NULL,
+    config TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS gc_queue(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,

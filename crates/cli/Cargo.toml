@@ -5,4 +5,12 @@ version.workspace = true
 publish.workspace = true
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
 filestore-core = { path = "../core" }
+
+[[bin]]
+name = "filestore"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,3 +1,260 @@
-fn main() {
-    println!("Hello, world!");
+//! 命令行：只调用核心库，不含逻辑。
+//!
+//! 每条命令直接打开元数据库执行（没有守护进程），退出时一切已经落盘。
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use filestore_core::clock::SystemClock;
+use filestore_core::data::{BlobId, DataLayer, Options};
+use filestore_core::locations;
+use filestore_core::meta::Meta;
+use filestore_core::storage::{Config, builtin_drivers};
+
+const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
+
+#[derive(Parser)]
+#[command(name = "filestore", about = "多存储位置的虚拟文件存储")]
+struct Cli {
+    /// 元数据库的路径，也就是文件系统的标识
+    #[arg(long, env = "FILESTORE_DB", global = true)]
+    db: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 文件系统
+    #[command(subcommand)]
+    Fs(FsCommand),
+    /// 存储位置
+    #[command(subcommand)]
+    Location(LocationCommand),
+    /// blob（字节串）
+    #[command(subcommand)]
+    Blob(BlobCommand),
+    /// 维护
+    #[command(subcommand)]
+    Maintain(MaintainCommand),
+}
+
+#[derive(Subcommand)]
+enum FsCommand {
+    /// 创建文件系统：新建元数据库并定下创建后不可改的参数
+    Create {
+        /// tile 大小（字节），创建后不可改
+        #[arg(long, default_value_t = DEFAULT_TILE_SIZE)]
+        tile_size: u64,
+    },
+    /// 查看文件系统信息
+    Info,
+}
+
+#[derive(Subcommand)]
+enum LocationCommand {
+    /// 添加存储位置
+    Add {
+        name: String,
+        #[arg(long)]
+        driver: String,
+        /// 驱动的配置项，可重复，例如 -c path=/mnt/disk1
+        #[arg(short, long = "config", value_name = "键=值")]
+        config: Vec<String>,
+    },
+    /// 列出存储位置
+    List,
+}
+
+#[derive(Subcommand)]
+enum BlobCommand {
+    /// 创建 blob，打印它的 id
+    Create,
+    /// 列出 blob
+    List,
+    /// 查看长度
+    Length { id: String },
+    /// 读取并写到标准输出（或 --out 指定的文件）
+    Read {
+        id: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        /// 读取的字节数，默认读到末尾
+        #[arg(long)]
+        length: Option<u64>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 从标准输入（或 --file 指定的文件）写入，结束时刷出
+    Write {
+        id: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// 改变长度
+    Truncate { id: String, length: u64 },
+    /// 删除
+    Delete { id: String },
+}
+
+#[derive(Subcommand)]
+enum MaintainCommand {
+    /// 物理删除已到期的待删除 object
+    Reclaim,
+}
+
+type Failure = String;
+
+fn open_meta(db: &Option<PathBuf>, must_exist: bool) -> Result<Arc<Meta>, Failure> {
+    let path = db
+        .as_ref()
+        .ok_or("请用 --db 或环境变量 FILESTORE_DB 指定元数据库")?;
+    if must_exist && !path.exists() {
+        return Err(format!("{} 不存在，先用 fs create 创建", path.display()));
+    }
+    Ok(Arc::new(Meta::open(path).map_err(|e| e.to_string())?))
+}
+
+fn open_layer(db: &Option<PathBuf>) -> Result<DataLayer, Failure> {
+    let meta = open_meta(db, true)?;
+    let attached = locations::attach_all(&meta, &builtin_drivers()).map_err(|e| e.to_string())?;
+    for (name, reason) in &attached.problems {
+        eprintln!("警告：存储位置 {name} 没有接入：{reason}");
+    }
+    DataLayer::new(
+        meta,
+        attached.stores,
+        Arc::new(SystemClock),
+        Options::default(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn blob_id(s: &str) -> Result<BlobId, Failure> {
+    BlobId::parse(s).ok_or_else(|| format!("不是有效的 blob id：{s}"))
+}
+
+fn run(cli: Cli) -> Result<(), Failure> {
+    match cli.command {
+        Command::Fs(FsCommand::Create { tile_size }) => {
+            if tile_size == 0 {
+                return Err("tile 大小必须大于零".into());
+            }
+            let meta = open_meta(&cli.db, false)?;
+            meta.init_tile_size(tile_size).map_err(|e| e.to_string())?;
+            println!("已创建，tile 大小 {tile_size} 字节");
+        }
+        Command::Fs(FsCommand::Info) => {
+            let meta = open_meta(&cli.db, true)?;
+            let tile = meta.tile_size().map_err(|e| e.to_string())?;
+            let locs = locations::list(&meta).map_err(|e| e.to_string())?;
+            println!(
+                "tile 大小：{}",
+                tile.map_or("未初始化".to_string(), |t| t.to_string())
+            );
+            println!("存储位置：{} 个", locs.len());
+        }
+        Command::Location(LocationCommand::Add {
+            name,
+            driver,
+            config,
+        }) => {
+            let meta = open_meta(&cli.db, true)?;
+            let mut cfg = Config::new();
+            for item in config {
+                let (k, v) = item
+                    .split_once('=')
+                    .ok_or(format!("配置项要写成 键=值：{item}"))?;
+                cfg = cfg.with(k, v);
+            }
+            let rec = locations::add(&meta, &builtin_drivers(), &SystemClock, &name, &driver, cfg)
+                .map_err(|e| e.to_string())?;
+            println!("{} {}", rec.id, rec.name);
+        }
+        Command::Location(LocationCommand::List) => {
+            let meta = open_meta(&cli.db, true)?;
+            for r in locations::list(&meta).map_err(|e| e.to_string())? {
+                println!("{}  {}  {}", r.id, r.name, r.driver);
+            }
+        }
+        Command::Blob(cmd) => {
+            let layer = open_layer(&cli.db)?;
+            blob(&layer, cmd)?;
+        }
+        Command::Maintain(MaintainCommand::Reclaim) => {
+            let layer = open_layer(&cli.db)?;
+            let n = layer.reclaim().map_err(|e| e.to_string())?;
+            println!("已回收 {n} 个 object");
+        }
+    }
+    Ok(())
+}
+
+fn blob(layer: &DataLayer, cmd: BlobCommand) -> Result<(), Failure> {
+    let e = |e: filestore_core::data::DataError| e.to_string();
+    match cmd {
+        BlobCommand::Create => println!("{}", layer.create().map_err(e)?),
+        BlobCommand::List => {
+            for id in layer.list().map_err(e)? {
+                println!("{id}");
+            }
+        }
+        BlobCommand::Length { id } => println!("{}", layer.length(blob_id(&id)?).map_err(e)?),
+        BlobCommand::Read {
+            id,
+            offset,
+            length,
+            out,
+        } => {
+            let id = blob_id(&id)?;
+            let total = layer.length(id).map_err(e)?;
+            let len = length.unwrap_or_else(|| total.saturating_sub(offset));
+            let data = layer.read_at(id, offset, len).map_err(e)?;
+            match out {
+                Some(p) => {
+                    std::fs::write(&p, &data).map_err(|x| format!("{}：{x}", p.display()))?
+                }
+                None => std::io::stdout()
+                    .write_all(&data)
+                    .map_err(|x| x.to_string())?,
+            }
+        }
+        BlobCommand::Write { id, offset, file } => {
+            let id = blob_id(&id)?;
+            let mut data = Vec::new();
+            match file {
+                Some(p) => data = std::fs::read(&p).map_err(|x| format!("{}：{x}", p.display()))?,
+                None => {
+                    std::io::stdin()
+                        .read_to_end(&mut data)
+                        .map_err(|x| x.to_string())?;
+                }
+            }
+            layer.write_at(id, offset, &data).map_err(e)?;
+            layer.flush(id).map_err(e)?;
+            println!("已写入 {} 字节", data.len());
+        }
+        BlobCommand::Truncate { id, length } => {
+            layer.truncate(blob_id(&id)?, length).map_err(e)?;
+        }
+        BlobCommand::Delete { id } => {
+            layer.delete(blob_id(&id)?).map_err(e)?;
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("错误：{msg}");
+            ExitCode::FAILURE
+        }
+    }
 }

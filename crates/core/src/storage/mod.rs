@@ -6,6 +6,11 @@ pub mod memory;
 mod types;
 
 pub use error::StorageError;
+
+/// 内置驱动的静态注册表。第一版只有本地目录驱动；内存驱动只用于测试，不在其中。
+pub fn builtin_drivers() -> Vec<std::sync::Arc<dyn Driver>> {
+    vec![std::sync::Arc::new(local::LocalDirDriver)]
+}
 pub use types::{Capabilities, Config, DriverInfo, Limits, LocationId, ObjectId, Stat};
 
 /// 驱动（类型）：一种存储实现，无状态。
