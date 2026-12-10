@@ -470,6 +470,48 @@ mod tests {
     }
 
     #[test]
+    fn data_survives_reopening_on_a_real_directory() {
+        use crate::storage::Config;
+        use crate::storage::Driver;
+        use crate::storage::local::LocalDirDriver;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let disk = dir.path().join("disk");
+        std::fs::create_dir(&disk).unwrap();
+        let config = Config::new().with("path", disk.to_str().unwrap());
+        let open = |first: bool| {
+            let meta = Arc::new(Meta::open(&db).unwrap());
+            if first {
+                meta.init_tile_size(TILE_SIZE).unwrap();
+            }
+            let store = LocalDirDriver.open(&config).unwrap();
+            if first {
+                store.init(LocationId([1; 16])).unwrap();
+            }
+            let clock = ManualClock::new(Timestamp(1_000_000));
+            let stores: Vec<(LocationId, Arc<dyn ObjectStore>)> =
+                vec![(LocationId([1; 16]), Arc::from(store))];
+            let options = Options {
+                max_object_size: MAX_OBJECT_SIZE,
+                ..Options::default()
+            };
+            DataLayer::new(meta, stores, Arc::new(clock), options).unwrap()
+        };
+        let data: Vec<u8> = (0..45).collect();
+        let id = {
+            let layer = open(true);
+            let id = layer.create().unwrap();
+            layer.write_at(id, 7, &data).unwrap();
+            layer.flush(id).unwrap();
+            id
+            // layer 在这里被丢弃，目录上的独占锁随之释放。
+        };
+        let layer = open(false);
+        assert_eq!(layer.length(id).unwrap(), 52);
+        assert_eq!(layer.read_at(id, 7, 45).unwrap(), data);
+    }
+
+    #[test]
     fn corrupted_object_is_detected() {
         let env = Env::new();
         let id = env.layer.create().unwrap();

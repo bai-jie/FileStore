@@ -169,6 +169,8 @@ dependencies = [
  "getrandom",
  "proptest",
  "rusqlite",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]

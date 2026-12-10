@@ -1,6 +1,7 @@
 //! 存储层：驱动接口、错误分类，以及内存驱动。
 
 mod error;
+pub mod local;
 pub mod memory;
 mod types;
 
