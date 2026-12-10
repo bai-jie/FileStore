@@ -1,0 +1,11 @@
+[package]
+name = "filestore-web"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+filestore-core = { path = "../core" }
+
+[dev-dependencies]
+tempfile = "3"

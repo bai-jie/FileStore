@@ -1,0 +1,206 @@
+//! 端到端：启动 `serve`，用原始 HTTP 请求走一遍网页界面的接口。
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
+fn cli(db: &Path, args: &[&str]) {
+    let st = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(db)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(st.success(), "{args:?}");
+}
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn http(
+    addr: &str,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    let mut req = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let code = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (code, raw[split + 4..].to_vec())
+}
+
+const X: (&str, &str) = ("X-Requested-With", "filestore");
+
+#[test]
+fn browse_upload_download_delete_and_guard_rails() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0, "服务没有启动");
+        if let Some(rest) = l.trim().strip_prefix("网页界面：http://") {
+            break rest.trim_end_matches('/').to_string();
+        }
+    };
+    let _server = Server(child);
+
+    let (c, page) = http(&addr, "GET", "/", &[], b"");
+    assert_eq!(c, 200);
+    assert!(String::from_utf8_lossy(&page).contains("FileStore"));
+
+    // 写请求没带头：拒绝；Host 不是本机：拒绝。
+    assert_eq!(http(&addr, "POST", "/api/mkdir?path=/a", &[], b"").0, 403);
+    let mut s = TcpStream::connect(&addr).unwrap();
+    s.write_all(b"GET /api/status HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+        .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 403"), "{out}");
+
+    assert_eq!(
+        http(&addr, "POST", "/api/mkdir?path=/docs", &[X], b"").0,
+        200
+    );
+    let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/upload?path=/docs/%E4%B8%AD%20x.bin",
+            &[X],
+            &payload
+        )
+        .0,
+        200
+    );
+    // 已存在时需要确认才覆盖。
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/upload?path=/docs/%E4%B8%AD%20x.bin",
+            &[X],
+            b"new"
+        )
+        .0,
+        409
+    );
+    let (c, listing) = http(&addr, "GET", "/api/ls?path=/docs", &[], b"");
+    let listing = String::from_utf8(listing).unwrap();
+    assert_eq!(c, 200);
+    assert!(
+        listing.contains("\"name\":\"中 x.bin\"") && listing.contains("\"length\":\"5000\"")
+            || listing.contains("\"length\":5000"),
+        "{listing}"
+    );
+    let (c, body) = http(
+        &addr,
+        "GET",
+        "/api/download?path=/docs/%E4%B8%AD%20x.bin",
+        &[],
+        b"",
+    );
+    assert_eq!((c, body), (200, payload));
+
+    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
+    let loc = String::from_utf8(loc).unwrap();
+    assert!(
+        loc.contains("\"name\":\"d1\"") && loc.contains("\"online\":true"),
+        "{loc}"
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/intent?name=d1&intent=read-only",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/intent?name=d1&intent=bogus",
+            &[X],
+            b""
+        )
+        .0,
+        400
+    );
+    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
+    assert!(
+        String::from_utf8(loc)
+            .unwrap()
+            .contains("\"intent\":\"read-only\"")
+    );
+    assert_eq!(
+        http(&addr, "POST", "/api/maintain?task=check", &[X], b"").0,
+        200
+    );
+
+    // 非空目录：不带 recursive 删不掉，带了才删。
+    assert_eq!(
+        http(&addr, "POST", "/api/delete?path=/docs", &[X], b"").0,
+        409
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/delete?path=/docs&recursive=1",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
+    assert_eq!(http(&addr, "GET", "/api/ls?path=/docs", &[], b"").0, 404);
+    assert_eq!(http(&addr, "POST", "/api/delete?path=/", &[X], b"").0, 400);
+}

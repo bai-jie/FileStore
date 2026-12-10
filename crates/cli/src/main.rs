@@ -50,6 +50,14 @@ enum Command {
         /// 允许其他用户访问（需要 /etc/fuse.conf 启用 user_allow_other，超级用户除外）
         #[arg(long)]
         allow_other: bool,
+        /// 同时提供网页界面，监听这个地址（例如 127.0.0.1:8080）
+        #[arg(long)]
+        web: Option<String>,
+    },
+    /// 不挂载，只运行后台维护和网页界面，Ctrl-C 退出
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: String,
     },
     /// 文件和目录
     #[command(flatten)]
@@ -171,6 +179,81 @@ fn open_meta(db: &Option<PathBuf>, must_exist: bool) -> Result<Arc<Meta>, Failur
         return Err(format!("{} 不存在，先用 fs create 创建", path.display()));
     }
     Ok(Arc::new(Meta::open(path).map_err(|e| e.to_string())?))
+}
+
+struct Daemon {
+    fs: Arc<filestore_core::naming::Fs>,
+    maintainer: filestore_core::maintenance::Maintainer,
+    web: Option<filestore_web::Server>,
+}
+
+impl Daemon {
+    fn stop(self) {
+        if let Some(w) = self.web {
+            w.stop();
+        }
+        self.maintainer.stop();
+    }
+}
+
+/// 启动后台维护，可选地启动网页界面。
+fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
+    use filestore_core::maintenance::Event;
+    let fs = Arc::new(
+        filestore_core::naming::Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock))
+            .map_err(|e| e.to_string())?,
+    );
+    let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = events.clone();
+    let maintainer = filestore_core::maintenance::Maintainer::start(
+        o.layer.clone(),
+        o.attached.managed.iter().map(|(_, m)| m.clone()).collect(),
+        o.live.clone(),
+        Default::default(),
+        move |e| {
+            let line = match e {
+                Event::ViewChanged => Some("存储位置状态有变化，开始调和".to_string()),
+                Event::Reconciled(r) if r.copied + r.removed + r.failed > 0 => Some(format!(
+                    "调和：复制 {}，移除 {}，未满足 {}，出错 {}",
+                    r.copied, r.removed, r.unsatisfied, r.failed
+                )),
+                Event::Reclaimed(n) if n > 0 => Some(format!("回收了 {n} 个 object")),
+                Event::Evicted(n) => Some(format!("淘汰了 {n} 份过期的缓存副本")),
+                Event::Failed(m) => Some(format!("后台任务出错：{m}")),
+                _ => None,
+            };
+            if let Some(line) = line {
+                eprintln!("{line}");
+                let mut l = log.lock().unwrap();
+                l.push(line);
+                if l.len() > 200 {
+                    l.remove(0);
+                }
+            }
+        },
+    );
+    let web = match web {
+        Some(addr) => {
+            let svc = Arc::new(filestore_web::Services {
+                fs: fs.clone(),
+                meta: o.meta.clone(),
+                layer: o.layer.clone(),
+                live: o.live.clone(),
+                managed: o.attached.managed.clone(),
+                problems: o.attached.problems.clone(),
+                events,
+            });
+            let server = filestore_web::serve(svc, addr).map_err(|e| format!("{addr}：{e}"))?;
+            eprintln!("网页界面：http://{}/", server.addr);
+            Some(server)
+        }
+        None => None,
+    };
+    Ok(Daemon {
+        fs,
+        maintainer,
+        web,
+    })
 }
 
 struct Opened {
@@ -363,39 +446,24 @@ fn run(cli: Cli) -> Result<(), Failure> {
             )
             .map_err(|e| e.to_string())?;
         }
+        Command::Serve { listen } => {
+            let daemon = start_daemon(open_all(&cli.db)?, Some(&listen))?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            ctrlc::set_handler(move || {
+                let _ = tx.send(());
+            })
+            .map_err(|e| e.to_string())?;
+            let _ = rx.recv();
+            daemon.fs.flush_all();
+            daemon.stop();
+        }
         Command::Mount {
             mountpoint,
             allow_other,
+            web,
         } => {
-            let o = open_all(&cli.db)?;
-            let fs = Arc::new(
-                filestore_core::naming::Fs::new(
-                    o.meta.clone(),
-                    o.layer.clone(),
-                    Arc::new(SystemClock),
-                )
-                .map_err(|e| e.to_string())?,
-            );
-            // 后台维护：探测离线的位置、状态变化时立即调和、定期调和和回收。
-            let maintainer = filestore_core::maintenance::Maintainer::start(
-                o.layer.clone(),
-                o.attached.managed.iter().map(|(_, m)| m.clone()).collect(),
-                o.live.clone(),
-                Default::default(),
-                |e| {
-                    use filestore_core::maintenance::Event;
-                    match e {
-                        Event::ViewChanged => eprintln!("存储位置状态有变化，开始调和"),
-                        Event::Reconciled(r) if r.copied + r.removed + r.failed > 0 => eprintln!(
-                            "调和：复制 {}，移除 {}，未满足 {}，出错 {}",
-                            r.copied, r.removed, r.unsatisfied, r.failed
-                        ),
-                        Event::Reclaimed(n) if n > 0 => eprintln!("回收了 {n} 个 object"),
-                        Event::Failed(m) => eprintln!("后台任务出错：{m}"),
-                        _ => {}
-                    }
-                },
-            );
+            let daemon = start_daemon(open_all(&cli.db)?, web.as_deref())?;
+            let fs = daemon.fs.clone();
             // Ctrl-C 和终止信号：请内核卸载，挂载调用随之返回，剩余数据在返回后刷出。
             let target = mountpoint.clone();
             ctrlc::set_handler(move || {
@@ -406,7 +474,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             })
             .map_err(|e| e.to_string())?;
             let r = filestore_fuse::mount(fs, &mountpoint, allow_other).map_err(|e| e.to_string());
-            maintainer.stop();
+            daemon.stop();
             r?;
         }
         Command::File(cmd) => {

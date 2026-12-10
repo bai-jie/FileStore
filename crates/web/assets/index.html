@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FileStore</title>
+<style>
+  :root { color-scheme: light dark; --bg:#fff; --fg:#1d2430; --muted:#697386; --line:#d9dee7; --accent:#2f6fed; --bad:#c43d3d; --good:#2c8a4b; --warn:#b7791f; --card:#f6f8fb; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14181f; --fg:#e4e8ef; --muted:#97a1b3; --line:#2b3340; --accent:#6c9bff; --bad:#ff7b7b; --good:#5fcf86; --warn:#e3b04b; --card:#1b212b; } }
+  body { margin:0; font:14px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; gap:20px; align-items:center; padding:10px 20px; border-bottom:1px solid var(--line); }
+  header b { font-size:16px; }
+  nav a { margin-right:14px; color:var(--muted); text-decoration:none; cursor:pointer; padding-bottom:4px; }
+  nav a.on { color:var(--fg); border-bottom:2px solid var(--accent); }
+  main { padding:20px; max-width:1100px; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; }
+  button { font:inherit; padding:4px 12px; border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:6px; cursor:pointer; }
+  button.danger { color:var(--bad); }
+  button:hover { border-color:var(--accent); }
+  input { font:inherit; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
+  .cards { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px 16px; min-width:150px; }
+  .card .n { font-size:22px; font-weight:600; }
+  .muted { color:var(--muted); } .bad { color:var(--bad); } .good { color:var(--good); } .warn { color:var(--warn); }
+  .bar { height:6px; background:var(--line); border-radius:3px; width:140px; overflow:hidden; }
+  .bar i { display:block; height:100%; background:var(--accent); }
+  #msg { position:fixed; right:20px; bottom:20px; max-width:420px; padding:10px 14px; border-radius:8px; background:var(--card); border:1px solid var(--line); display:none; }
+  .row { display:flex; gap:8px; align-items:center; margin:10px 0; flex-wrap:wrap; }
+  a.l { color:var(--accent); cursor:pointer; text-decoration:none; }
+</style>
+</head>
+<body>
+<header><b>FileStore</b>
+<nav id="nav"></nav></header>
+<main id="main"></main>
+<div id="msg"></div>
+<script>
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+function h(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "on") for (const [ev, fn] of Object.entries(v)) e.addEventListener(ev, fn);
+    else if (k === "class") e.className = v;
+    else e.setAttribute(k, v);
+  }
+  for (const c of kids.flat()) e.append(c instanceof Node ? c : document.createTextNode(c ?? ""));
+  return e;
+}
+function toast(text, bad) {
+  const m = $("#msg"); m.textContent = text; m.style.display = "block";
+  m.style.borderColor = bad ? "var(--bad)" : "var(--line)";
+  clearTimeout(toast.t); toast.t = setTimeout(() => m.style.display = "none", 6000);
+}
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { "X-Requested-With": "filestore", ...(opts.headers || {}) } });
+  const type = r.headers.get("content-type") || "";
+  const body = type.includes("json") ? await r.json() : r;
+  if (!r.ok) throw new Error(body.error || r.statusText);
+  return body;
+}
+const post = (path, q = {}, body) => api(path + "?" + new URLSearchParams(q), { method: "POST", body });
+function size(n) {
+  if (n == null) return "未知";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"]; let i = 0; n = Number(n);
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : n) + " " + u[i];
+}
+async function act(fn, ok) {
+  try { const r = await fn(); toast(ok ?? r?.message ?? "完成"); } catch (e) { toast(e.message, true); }
+  render();
+}
+
+const pages = {
+  async overview(root) {
+    const s = await api("/api/status");
+    root.append(h("div", { class: "cards" },
+      card("存储位置在线", `${s.locations_online} / ${s.locations_total}`),
+      card("可用空间", size(s.capacity_free), "总 " + size(s.capacity_total)),
+      card("内存中未落盘的数据", size(s.dirty_bytes)),
+      card("只在缓存里的数据", size(s.cache_only_bytes), s.cache_only_objects + " 个 object，还没有持久副本")));
+    if (s.cache_only_objects > 0)
+      root.append(h("p", { class: "warn" }, "提示：有数据目前只有缓存副本。在持久存储位置上线并完成调和之前，这些数据没有持久保障。"));
+    const ev = await api("/api/events");
+    root.append(h("h3", {}, "最近的任务结果"), ev.length ? h("ul", {}, ev.slice(-10).reverse().map(e => h("li", {}, e))) : h("p", { class: "muted" }, "暂无"));
+  },
+  async locations(root) {
+    const ls = await api("/api/locations");
+    const rows = ls.map(l => h("tr", {},
+      h("td", {}, l.name), h("td", {}, l.driver),
+      h("td", { class: !l.attached ? "bad" : l.online ? "good" : "bad" }, !l.attached ? "没有接入" : l.online ? "在线" : "离线"),
+      h("td", {}, l.intent),
+      h("td", {}, Object.entries(l.tags).map(([k, v]) => `${k}=${v}`).join(", ")),
+      h("td", {}, size(l.free) + " / " + size(l.total),
+        l.total ? h("div", { class: "bar" }, h("i", { style: `width:${Math.max(0, Math.min(100, 100 - (l.free / l.total) * 100))}%` })) : ""),
+      h("td", { class: "bad" }, l.error ?? ""),
+      h("td", {}, intentButtons(l))));
+    root.append(h("table", {}, h("thead", {}, h("tr", {}, ["名称", "驱动", "状态", "意图", "标签", "可用 / 总空间", "最近错误", "操作"].map(t => h("th", {}, t)))), h("tbody", {}, rows)));
+    root.append(h("p", { class: "muted" }, "意图是你的设置，状态是系统观察到的。排空会把这个存储位置上的数据按放置要求搬走；离线意图让系统不再使用它。"));
+  },
+  async files(root) {
+    const path = state.path;
+    let d;
+    try { d = await api("/api/ls?" + new URLSearchParams({ path })); } catch (e) { root.append(h("p", { class: "bad" }, e.message)); return; }
+    const parts = path.split("/").filter(Boolean);
+    const crumbs = [h("a", { class: "l", on: { click: () => go("/") } }, "根")];
+    parts.forEach((p, i) => crumbs.push(" / ", h("a", { class: "l", on: { click: () => go("/" + parts.slice(0, i + 1).join("/")) } }, p)));
+    root.append(h("div", { class: "row" }, crumbs));
+    const join = n => (path === "/" ? "" : path) + "/" + n;
+    root.append(h("div", { class: "row" },
+      h("button", { on: { click: () => { const n = prompt("新目录名"); if (n) act(() => post("/api/mkdir", { path: join(n) })); } } }, "新建目录"),
+      h("input", { type: "file", id: "up" }),
+      h("button", { on: { click: upload } }, "上传")));
+    const rows = d.entries.sort((a, b) => (a.kind === "dir" ? 0 : 1) - (b.kind === "dir" ? 0 : 1) || a.name.localeCompare(b.name)).map(e => h("tr", {},
+      h("td", {}, e.kind === "dir" ? h("a", { class: "l", on: { click: () => go(join(e.name)) } }, e.name + "/") :
+        e.kind === "file" ? h("a", { class: "l", href: "/api/download?" + new URLSearchParams({ path: join(e.name) }) }, e.name) : e.name + " →"),
+      h("td", {}, e.kind === "file" ? size(e.length) : ""),
+      h("td", {}, new Date(Number(e.mtime)).toLocaleString()),
+      h("td", {},
+        h("button", { on: { click: () => { const n = prompt("改名为（完整路径）", join(e.name)); if (n && n !== join(e.name)) act(() => post("/api/rename", { from: join(e.name), to: n })); } } }, "改名"), " ",
+        h("button", { class: "danger", on: { click: () => del(join(e.name), e.kind === "dir") } }, "删除"))));
+    root.append(h("table", {}, h("thead", {}, h("tr", {}, ["名称", "大小", "修改时间", "操作"].map(t => h("th", {}, t)))), h("tbody", {}, rows)));
+    if (!rows.length) root.append(h("p", { class: "muted" }, "空目录"));
+  },
+  async tasks(root) {
+    const t = (name, label, desc, danger) => h("tr", {}, h("td", {}, label), h("td", { class: "muted" }, desc),
+      h("td", {}, h("button", { class: danger ? "danger" : "", on: { click: () => {
+        if (danger && !confirm(danger)) return;
+        act(() => post("/api/maintain", { task: name }));
+      } } }, "运行")));
+    root.append(h("table", {}, h("tbody", {},
+      t("reconcile", "调和", "按放置策略补齐缺的副本、移除多余的副本"),
+      t("reclaim", "回收", "删除已经没有引用、过了宽限期的 object"),
+      t("evict", "淘汰缓存", "去掉过期的缓存副本（只有缓存副本的数据不会被淘汰）"),
+      t("check", "核对", "读出每个副本，核对大小和校验和（只检查，不改动）"),
+      t("repair", "核对并修复", "核对，并去掉已确认损坏、且有完好副本的副本记录", "修复会去掉损坏副本的记录。只有存在另一份校验通过的副本时才会去掉。继续？"))));
+    root.append(h("p", { class: "muted" }, "后台线程在存储位置状态变化时会自动调和，并定期回收和淘汰；这里是手动触发。"));
+  },
+};
+function card(title, n, sub) { return h("div", { class: "card" }, h("div", { class: "muted" }, title), h("div", { class: "n" }, n), sub ? h("div", { class: "muted" }, sub) : ""); }
+function intentButtons(l) {
+  const set = (intent, warn) => h("button", { class: warn ? "danger" : "", on: { click: () => {
+    if (warn && !confirm(warn)) return;
+    act(() => post("/api/location/intent", { name: l.name, intent }), `${l.name} 的意图已设为 ${intent}`);
+  } } }, { "enabled": "启用", "read-only": "只读", "offline": "离线", "draining": "排空" }[intent]);
+  const out = [];
+  if (l.intent !== "enabled") out.push(set("enabled"), " ");
+  if (l.intent !== "read-only") out.push(set("read-only"), " ");
+  if (l.intent !== "offline") out.push(set("offline", `把 ${l.name} 设为离线意图：系统不会再读写它，数据只剩它一份的文件会读不到。继续？`), " ");
+  if (l.intent !== "draining") out.push(set("draining", `排空 ${l.name}：系统会把它上面的数据按放置要求搬到别处，并不再往里写新数据。继续？`));
+  return out;
+}
+function del(path, isDir) {
+  if (isDir) {
+    const typed = prompt(`将递归删除目录 ${path} 及其中所有内容，无法恢复。\n请输入目录名确认：`);
+    if (typed !== path.split("/").pop()) return typed === null ? null : toast("输入与目录名不符，没有删除", true);
+    return act(() => post("/api/delete", { path, recursive: 1 }), "已删除");
+  }
+  if (confirm(`删除文件 ${path}？无法恢复。`)) act(() => post("/api/delete", { path }), "已删除");
+}
+async function upload() {
+  const f = $("#up").files[0]; if (!f) return toast("先选择文件", true);
+  const path = (state.path === "/" ? "" : state.path) + "/" + f.name;
+  let q = { path };
+  try { await post("/api/upload", q, f); toast("已上传"); }
+  catch (e) {
+    if (e.message.startsWith("已存在") && confirm(`${path} 已存在，覆盖？`)) await act(() => post("/api/upload", { ...q, overwrite: 1 }, f), "已覆盖");
+    else toast(e.message, true);
+  }
+  render();
+}
+const state = { page: "overview", path: "/" };
+const names = { overview: "概览", locations: "存储位置", files: "文件", tasks: "任务" };
+function go(path) { state.path = path; state.page = "files"; render(); }
+async function render() {
+  const nav = $("#nav"); nav.replaceChildren(...Object.entries(names).map(([k, v]) => h("a", { class: k === state.page ? "on" : "", on: { click: () => { state.page = k; render(); } } }, v)));
+  const root = h("div"); 
+  try { await pages[state.page](root); } catch (e) { root.append(h("p", { class: "bad" }, e.message)); }
+  $("#main").replaceChildren(root);
+}
+render();
+setInterval(() => { if (state.page === "overview" || state.page === "locations") render(); }, 5000);
+</script>
+</body>
+</html>

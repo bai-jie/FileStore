@@ -290,6 +290,7 @@ dependencies = [
  "ctrlc",
  "filestore-core",
  "filestore-fuse",
+ "filestore-web",
  "tempfile",
 ]
 
@@ -312,6 +313,14 @@ dependencies = [
  "filestore-core",
  "fuser",
  "libc",
+]
+
+[[package]]
+name = "filestore-web"
+version = "0.0.0"
+dependencies = [
+ "filestore-core",
+ "tempfile",
 ]
 
 [[package]]

@@ -5,6 +5,7 @@
 
 mod error;
 mod ops;
+pub mod path;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
