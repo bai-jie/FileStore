@@ -9,6 +9,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::data::DataError;
 
+/// 元数据库的结构版本。改了表结构就加一，并在 `migrate` 里加上从上一版升级的步骤。
+pub const SCHEMA_VERSION: i64 = 1;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS params(
     key TEXT PRIMARY KEY,
@@ -98,6 +101,14 @@ CREATE TABLE IF NOT EXISTS gc_queue(
 );
 ";
 
+/// 从 `from` 版本逐版升级到当前版本；全新的库 `from` 是 0，建表已经是最新结构。
+fn migrate(conn: &Connection, from: i64) -> Result<(), DataError> {
+    // 例：if from < 2 { conn.execute_batch("ALTER TABLE ...")?; }
+    let _ = from;
+    conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+    Ok(())
+}
+
 pub struct Meta {
     conn: Mutex<Connection>,
 }
@@ -115,7 +126,25 @@ impl Meta {
         // 内存数据库不支持 WAL，这条对它是空操作。
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous=FULL;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let existing: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='params'",
+            [],
+            |r| r.get(0),
+        )?;
+        if version > SCHEMA_VERSION {
+            return Err(DataError::Meta(format!(
+                "元数据库是更新的版本创建的（结构版本 {version}，本程序支持到 {SCHEMA_VERSION}），请升级程序"
+            )));
+        }
+        // 没有版本号但已有表：第一版之前创建的，结构就是版本 1。
+        let from = if existing > 0 && version == 0 {
+            1
+        } else {
+            version
+        };
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn, from)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -208,5 +237,45 @@ impl Meta {
                     .map_err(|_| DataError::Meta(format!("tile_size 不是整数：{s}"))),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn new_databases_get_the_current_version_and_newer_ones_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let m = Meta::open(&path).unwrap();
+            let v: i64 = m
+                .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION);
+        }
+        // 没有版本号的旧库按版本 1 接受。
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("PRAGMA user_version=0").unwrap();
+        }
+        Meta::open(&path).unwrap();
+        // 更新的版本创建的库拒绝打开，并且不改动它。
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!("PRAGMA user_version={}", SCHEMA_VERSION + 1))
+                .unwrap();
+        }
+        let err = match Meta::open(&path) {
+            Ok(_) => panic!("应该拒绝"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("更新的版本"), "{err}");
+        let c = Connection::open(&path).unwrap();
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION + 1);
     }
 }
