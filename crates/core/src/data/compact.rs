@@ -4,6 +4,7 @@
 //! 版本变了（期间有写入或截断）就放弃，新 object 由待删除表里的登记回收。
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use rusqlite::{OptionalExtension, params};
 
@@ -95,11 +96,10 @@ impl DataLayer {
                 .filter(|s| s.start >= *run_start && s.start < run_start + run_len)
             {
                 let row = &rows[seg.slice];
-                if !fetched.contains_key(&row.object_id) {
-                    let data = self.fetch_object(row)?;
-                    fetched.insert(row.object_id, data);
-                }
-                let data = &fetched[&row.object_id];
+                let data = match fetched.entry(row.object_id) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(self.fetch_object(row)?),
+                };
                 let from = seg.object_offset as usize;
                 let dst = (seg.start - run_start) as usize;
                 buf[dst..dst + seg.len as usize]

@@ -81,6 +81,10 @@ impl Default for Options {
     }
 }
 
+/// 测试挂钩的类型。
+#[cfg(test)]
+pub(crate) type TestHook = Box<dyn Fn(&DataLayer) + Send>;
+
 struct BlobState {
     /// 包含尚未刷出的写入的长度。
     length: u64,
@@ -98,7 +102,7 @@ pub struct DataLayer {
     blobs: Mutex<HashMap<BlobId, Arc<Mutex<BlobState>>>>,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
     #[cfg(test)]
-    pub(crate) after_compact_upload: Mutex<Option<Box<dyn Fn(&DataLayer) + Send>>>,
+    pub(crate) after_compact_upload: Mutex<Option<TestHook>>,
 }
 
 fn ts(t: crate::clock::Timestamp) -> i64 {
