@@ -19,8 +19,8 @@ use filestore_core::meta::Meta;
 use filestore_core::naming::path::{parent_of, resolve};
 use filestore_core::naming::{Attr, Ctx, Fs, Ino, Kind, ROOT, SetAttr};
 use filestore_core::placement::{Locations, Observed, Tags};
-use filestore_core::storage::LocationId;
-use filestore_core::storage::managed::ManagedStore;
+use filestore_core::policy_store;
+use filestore_core::storage::{Config, builtin_drivers};
 
 use http::{Request, Response};
 
@@ -32,7 +32,6 @@ pub struct Services {
     pub meta: Arc<Meta>,
     pub layer: Arc<DataLayer>,
     pub live: Arc<LiveLocations>,
-    pub managed: Vec<(LocationId, Arc<ManagedStore>)>,
     /// 启动时没接入的存储位置：（名字，原因）。
     pub problems: Vec<(String, String)>,
     /// 界面里最近的后台事件（新的在后）。
@@ -219,6 +218,109 @@ fn route(svc: &Services, req: &mut Request) -> R {
             locations::set_tags(&svc.meta, param(req, "name")?, &tags).map_err(fs_err)?;
             svc.live.invalidate();
             Ok(ok())
+        }
+        "/api/drivers" => Ok(Response::json(
+            200,
+            json::array(
+                builtin_drivers()
+                    .iter()
+                    .map(|d| {
+                        let i = d.info();
+                        json::object(&[
+                            ("name", json::string(&i.name)),
+                            ("description", json::string(&i.description)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        )),
+        "/api/location/add" => {
+            need_post(req)?;
+            let mut cfg = Config::new();
+            for line in param(req, "config")?
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+            {
+                let (k, v) = line
+                    .split_once('=')
+                    .ok_or_else(|| bad("配置项要写成 键=值，一行一个"))?;
+                cfg = cfg.with(k.trim(), v.trim());
+            }
+            let name = param(req, "name")?;
+            let drivers = builtin_drivers();
+            locations::add(
+                &svc.meta,
+                &drivers,
+                &filestore_core::clock::SystemClock,
+                name,
+                param(req, "driver")?,
+                cfg,
+            )
+            .map_err(fs_err)?;
+            // 添加成功后立即接入，不用重启。
+            svc.live
+                .attach_new(&svc.layer, &drivers, name)
+                .map_err(|e| (500, e))?;
+            Ok(ok())
+        }
+        "/api/policy" => {
+            if req.method == "POST" {
+                if let Ok(c) = param(req, "copies") {
+                    let copies: usize = c.parse().map_err(|_| bad("份数要是正整数"))?;
+                    let spread = req
+                        .query
+                        .get("spread")
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty());
+                    policy_store::set(&svc.meta, copies, spread).map_err(fs_err)?;
+                }
+                policy_store::set_cache(
+                    &svc.meta,
+                    req.query.get("read_cache").map(String::as_str),
+                    req.query.get("write_cache").map(String::as_str),
+                    req.query.get("cache_ttl").and_then(|v| v.parse().ok()),
+                )
+                .map_err(fs_err)?;
+            }
+            let p = policy_store::get(&svc.meta).map_err(fs_err)?;
+            let req0 = &p.durable[0];
+            let copies = match req0.count {
+                filestore_core::placement::Count::N(n) => n.to_string(),
+                filestore_core::placement::Count::All => "0".into(),
+            };
+            let show = |c: &Option<filestore_core::placement::CacheSpec>| {
+                c.as_ref().map_or("null".to_string(), |s| {
+                    json::string(
+                        &s.requirement
+                            .selector
+                            .0
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )
+                })
+            };
+            Ok(Response::json(
+                200,
+                json::object(&[
+                    ("copies", copies),
+                    (
+                        "spread",
+                        req0.spread.as_deref().map_or("null".into(), json::string),
+                    ),
+                    ("read_cache", show(&p.read_cache)),
+                    ("write_cache", show(&p.write_cache)),
+                    (
+                        "cache_ttl",
+                        p.read_cache
+                            .as_ref()
+                            .or(p.write_cache.as_ref())
+                            .map_or(7 * 24 * 3600, |s| s.ttl.as_secs())
+                            .to_string(),
+                    ),
+                ]),
+            ))
         }
         "/api/maintain" => {
             need_post(req)?;
@@ -501,11 +603,7 @@ fn locations_json(svc: &Services) -> String {
     let records = locations::list(&svc.meta).unwrap_or_default();
     let mut out = Vec::new();
     for r in records {
-        let health = svc
-            .managed
-            .iter()
-            .find(|(id, _)| *id == r.id)
-            .map(|(_, m)| m.health());
+        let health = svc.live.health_of(r.id);
         let problem = svc
             .problems
             .iter()

@@ -198,6 +198,8 @@ function Locations({ notify }: { notify: Notify }) {
           ))}
         </tbody>
       </table>
+      <AddLocation notify={notify} done={reload} />
+      <PolicyPanel notify={notify} />
       <p className="muted">
         意图是你的设置，状态是系统观察到的。排空会把这个存储位置上的数据按放置要求搬走；离线意图让系统不再使用它。
       </p>
@@ -357,6 +359,101 @@ function Tasks({ notify }: { notify: Notify }) {
         </tbody>
       </table>
       <p className="muted">后台线程在存储位置状态变化时会自动调和，并定期回收和淘汰；这里是手动触发。</p>
+    </>
+  )
+}
+
+function AddLocation({ notify, done }: { notify: Notify; done: () => void }) {
+  const drivers = useLoad(() => api<{ name: string; description: string }[]>('/api/drivers'))
+  const [name, setName] = useState('')
+  const [driver, setDriver] = useState('')
+  const [config, setConfig] = useState('')
+  const chosen = driver || drivers.data?.[0]?.name || ''
+  const submit = async () => {
+    try {
+      await post('/api/location/add', { name, driver: chosen, config })
+      notify(`已添加并接入 ${name}`)
+      setName('')
+      setConfig('')
+      done()
+    } catch (e) {
+      notify((e as Error).message, true)
+    }
+  }
+  return (
+    <>
+      <h3>添加存储位置</h3>
+      <div className="row">
+        <input placeholder="名称" value={name} onChange={(e) => setName(e.target.value)} />
+        <select value={chosen} onChange={(e) => setDriver(e.target.value)}>
+          {drivers.data?.map((d) => (
+            <option key={d.name} value={d.name} title={d.description}>{d.name}</option>
+          ))}
+        </select>
+        <textarea
+          placeholder={'配置，一行一个 键=值，例如\npath=/mnt/disk1'}
+          value={config}
+          onChange={(e) => setConfig(e.target.value)}
+          rows={2}
+        />
+        <button disabled={!name || !chosen} onClick={submit}>添加</button>
+      </div>
+    </>
+  )
+}
+
+interface Policy {
+  copies: number
+  spread: string | null
+  read_cache: string | null
+  write_cache: string | null
+  cache_ttl: number
+}
+
+function PolicyPanel({ notify }: { notify: Notify }) {
+  const { data, reload } = useLoad(() => api<Policy>('/api/policy'))
+  const [f, setF] = useState<{ copies: string; spread: string; read: string; write: string; ttl: string }>()
+  useEffect(() => {
+    if (data)
+      setF({
+        copies: String(data.copies),
+        spread: data.spread ?? '',
+        read: data.read_cache ?? '',
+        write: data.write_cache ?? '',
+        ttl: String(data.cache_ttl),
+      })
+  }, [data])
+  if (!f) return null
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value })
+  const save = async () => {
+    if (f.write && !confirm('写缓存让写入先只落在缓存位置，持久副本之后才补齐；在补齐之前数据没有持久保障。继续？')) return
+    try {
+      await post('/api/policy', {
+        copies: f.copies,
+        spread: f.spread,
+        read_cache: f.read,
+        write_cache: f.write,
+        cache_ttl: f.ttl,
+      })
+      notify('策略已保存')
+    } catch (e) {
+      notify((e as Error).message, true)
+    }
+    reload()
+  }
+  return (
+    <>
+      <h3>放置策略</h3>
+      <div className="row">
+        <label>每个 object 存几份 <input size={3} value={f.copies} onChange={set('copies')} /></label>
+        <label>分散标签 <input size={10} value={f.spread} onChange={set('spread')} placeholder="例如 disk" /></label>
+      </div>
+      <div className="row">
+        <label>读缓存位置 <input size={14} value={f.read} onChange={set('read')} placeholder="标签=值，留空不用" /></label>
+        <label>写缓存位置 <input size={14} value={f.write} onChange={set('write')} placeholder="标签=值，留空不用" /></label>
+        <label>缓存有效期（秒） <input size={9} value={f.ttl} onChange={set('ttl')} /></label>
+        <button onClick={save}>保存</button>
+      </div>
     </>
   )
 }

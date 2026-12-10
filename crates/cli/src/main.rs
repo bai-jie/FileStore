@@ -211,7 +211,10 @@ fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
     let log = events.clone();
     let maintainer = filestore_core::maintenance::Maintainer::start(
         o.layer.clone(),
-        o.attached.managed.iter().map(|(_, m)| m.clone()).collect(),
+        {
+            let live = o.live.clone();
+            move || live.managed()
+        },
         o.live.clone(),
         Default::default(),
         move |e| {
@@ -243,7 +246,6 @@ fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
                 meta: o.meta.clone(),
                 layer: o.layer.clone(),
                 live: o.live.clone(),
-                managed: o.attached.managed.clone(),
                 problems: o.attached.problems.clone(),
                 events,
             });

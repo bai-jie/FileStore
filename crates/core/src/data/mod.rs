@@ -124,7 +124,7 @@ struct Blob {
 
 pub struct DataLayer {
     meta: Arc<Meta>,
-    stores: Vec<(LocationId, Arc<dyn ObjectStore>)>,
+    stores: std::sync::RwLock<Vec<(LocationId, Arc<dyn ObjectStore>)>>,
     policy: Arc<dyn PolicyProvider>,
     view: Arc<dyn Locations>,
     clock: Arc<dyn Clock>,
@@ -167,7 +167,7 @@ impl DataLayer {
             Arc::new(AllOnline(stores.iter().map(|(id, _)| *id).collect()));
         Ok(Self {
             meta,
-            stores,
+            stores: std::sync::RwLock::new(stores),
             policy: Arc::new(FixedPolicy(Policy::single_copy_anywhere())),
             view,
             clock,
@@ -231,7 +231,8 @@ impl DataLayer {
     /// 所有已接入存储位置的总空间和可用空间（只算报告了数值的位置，查询失败的跳过）。
     pub fn capacity(&self) -> (u64, u64) {
         let (mut total, mut free) = (0u64, 0u64);
-        for (_, store) in &self.stores {
+        let stores = self.stores.read().unwrap().clone();
+        for (_, store) in &stores {
             if let Ok(st) = store.stat() {
                 total = total.saturating_add(st.total.unwrap_or(0));
                 free = free.saturating_add(st.free.unwrap_or(0));
@@ -674,11 +675,23 @@ impl DataLayer {
 
     // ---- 内部 ----
 
-    fn store(&self, loc: LocationId) -> Option<&Arc<dyn ObjectStore>> {
+    fn store(&self, loc: LocationId) -> Option<Arc<dyn ObjectStore>> {
         self.stores
+            .read()
+            .unwrap()
             .iter()
             .find(|(id, _)| *id == loc)
-            .map(|(_, s)| s)
+            .map(|(_, s)| s.clone())
+    }
+
+    /// 运行中接入一个新的存储位置。已经接入的位置不能重复接入。
+    pub fn attach(&self, id: LocationId, store: Arc<dyn ObjectStore>) -> bool {
+        let mut stores = self.stores.write().unwrap();
+        if stores.iter().any(|(i, _)| *i == id) {
+            return false;
+        }
+        stores.push((id, store));
+        true
     }
 
     /// 取得 blob 的内存状态，没有则从元数据库加载。

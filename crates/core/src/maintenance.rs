@@ -64,7 +64,7 @@ fn signature(view: &dyn Locations) -> Signature {
 impl Maintainer {
     pub fn start(
         layer: Arc<DataLayer>,
-        stores: Vec<Arc<ManagedStore>>,
+        stores: impl Fn() -> Vec<Arc<ManagedStore>> + Send + 'static,
         view: Arc<dyn Locations>,
         opts: MaintenanceOptions,
         on_event: impl Fn(Event) + Send + 'static,
@@ -89,7 +89,7 @@ impl Maintainer {
                     }
                 }
                 // 只探测离线的位置；在线的位置靠正常调用发现问题。
-                for s in &stores {
+                for s in &stores() {
                     if !s.health().online() {
                         s.probe();
                     }
@@ -274,7 +274,10 @@ mod tests {
         let log = events.clone();
         let m = Maintainer::start(
             layer.clone(),
-            managed.clone(),
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
             view,
             MaintenanceOptions {
                 probe_every: Duration::from_millis(20),
@@ -308,7 +311,10 @@ mod tests {
         let c = count.clone();
         let m = Maintainer::start(
             layer,
-            managed,
+            {
+                let m = managed.clone();
+                move || m.clone()
+            },
             view,
             MaintenanceOptions {
                 probe_every: Duration::from_millis(10),

@@ -277,7 +277,7 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
 /// 接入失败的位置、离线的位置都是离线。
 pub struct LiveLocations {
     meta: Arc<Meta>,
-    health: Vec<(LocationId, Arc<Health>)>,
+    managed: std::sync::RwLock<Vec<(LocationId, Arc<ManagedStore>)>>,
     cache: std::sync::Mutex<Option<(std::time::Instant, Vec<LocationRecord>)>>,
     ttl: std::time::Duration,
 }
@@ -286,14 +286,52 @@ impl LiveLocations {
     pub fn new(meta: Arc<Meta>, attached: &Attached) -> Self {
         Self {
             meta,
-            health: attached
-                .managed
-                .iter()
-                .map(|(id, m)| (*id, m.health()))
-                .collect(),
+            managed: std::sync::RwLock::new(attached.managed.clone()),
             cache: std::sync::Mutex::new(None),
             ttl: std::time::Duration::from_secs(1),
         }
+    }
+
+    pub fn health_of(&self, id: LocationId) -> Option<Arc<Health>> {
+        self.managed
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, m)| m.health())
+    }
+
+    /// 当前接入的所有存储位置的管理句柄。
+    pub fn managed(&self) -> Vec<Arc<ManagedStore>> {
+        self.managed
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect()
+    }
+
+    /// 运行中接入一个已经添加（有记录）但还没接入的存储位置。
+    pub fn attach_new(
+        &self,
+        layer: &crate::data::DataLayer,
+        drivers: &[Arc<dyn Driver>],
+        name: &str,
+    ) -> Result<(), String> {
+        let rec = list(&self.meta)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|r| r.name == name)
+            .ok_or_else(|| format!("没有叫 {name} 的存储位置"))?;
+        if self.health_of(rec.id).is_some() {
+            return Ok(());
+        }
+        let store = attach_one(&rec, drivers)?;
+        let m = Arc::new(ManagedStore::new(store, ManagedOptions::default()));
+        layer.attach(rec.id, m.clone());
+        self.managed.write().unwrap().push((rec.id, m));
+        self.invalidate();
+        Ok(())
     }
 
     /// 让下次取视图时重新读记录（改了标签或意图之后）。
@@ -319,12 +357,8 @@ impl crate::placement::Locations for LiveLocations {
         self.records()
             .into_iter()
             .map(|r| {
-                let h = self
-                    .health
-                    .iter()
-                    .find(|(id, _)| *id == r.id)
-                    .map(|(_, h)| h);
-                let online = h.is_some_and(|h| h.online());
+                let h = self.health_of(r.id);
+                let online = h.as_ref().is_some_and(|h| h.online());
                 LocationInfo {
                     id: r.id,
                     name: r.name,
@@ -353,6 +387,34 @@ pub struct Attached {
 }
 
 /// 对每个记录的位置尝试接入一次，并核对身份标记。
+/// 接入一个存储位置：打开实例并核对身份标记。
+fn attach_one(
+    rec: &LocationRecord,
+    drivers: &[Arc<dyn Driver>],
+) -> Result<Arc<dyn ObjectStore>, String> {
+    let d = find_driver(drivers, &rec.driver).map_err(|e| e.0)?;
+    let store = d.open(&rec.config).map_err(|e| e.to_string())?;
+    match store.identity() {
+        Ok(Some(id)) if id == rec.id => Ok(Arc::from(store)),
+        Ok(Some(other)) => {
+            let _ = store.close();
+            Err(format!(
+                "身份不符：标记是 {}，记录是 {}",
+                hex(&other.0),
+                hex(&rec.id.0)
+            ))
+        }
+        Ok(None) => {
+            let _ = store.close();
+            Err("没有身份标记，可能没有挂载".into())
+        }
+        Err(e) => {
+            let _ = store.close();
+            Err(e.to_string())
+        }
+    }
+}
+
 pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, ControlError> {
     let mut out = Attached {
         stores: Vec::new(),
@@ -360,29 +422,7 @@ pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, 
         problems: Vec::new(),
     };
     for rec in list(meta)? {
-        let attempt = (|| -> Result<Arc<dyn ObjectStore>, String> {
-            let d = find_driver(drivers, &rec.driver).map_err(|e| e.0)?;
-            let store = d.open(&rec.config).map_err(|e| e.to_string())?;
-            match store.identity() {
-                Ok(Some(id)) if id == rec.id => Ok(Arc::from(store)),
-                Ok(Some(other)) => {
-                    let _ = store.close();
-                    Err(format!(
-                        "身份不符：标记是 {}，记录是 {}",
-                        hex(&other.0),
-                        hex(&rec.id.0)
-                    ))
-                }
-                Ok(None) => {
-                    let _ = store.close();
-                    Err("没有身份标记，可能没有挂载".into())
-                }
-                Err(e) => {
-                    let _ = store.close();
-                    Err(e.to_string())
-                }
-            }
-        })();
+        let attempt = attach_one(&rec, drivers);
         match attempt {
             Ok(store) => {
                 let m = Arc::new(ManagedStore::new(store, ManagedOptions::default()));

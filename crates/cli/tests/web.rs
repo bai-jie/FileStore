@@ -180,6 +180,63 @@ fn browse_upload_download_delete_and_guard_rails() {
             .unwrap()
             .contains("\"intent\":\"read-only\"")
     );
+    // 运行中添加存储位置，立即接入；策略可以读写。
+    let disk2 = dir.path().join("disk2");
+    std::fs::create_dir(&disk2).unwrap();
+    let add = format!(
+        "/api/location/add?name=d2&driver=local-dir&config=path%3D{}",
+        disk2.display()
+    );
+    assert_eq!(http(&addr, "POST", &add, &[X], b"").0, 200);
+    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
+    let loc = String::from_utf8(loc).unwrap();
+    assert!(
+        loc.contains("\"name\":\"d2\"") && loc.contains("\"attached\":true"),
+        "{loc}"
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/add?name=d2&driver=local-dir&config=path%3Dx",
+            &[X],
+            b""
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/policy?copies=2&write_cache=tier%3Dssd",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
+    let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
+    let pol = String::from_utf8(pol).unwrap();
+    assert!(
+        pol.contains("\"copies\":2") && pol.contains("\"write_cache\":\"tier=ssd\""),
+        "{pol}"
+    );
+    assert_eq!(
+        http(&addr, "POST", "/api/policy?copies=0", &[X], b"").0,
+        400
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/policy?copies=1&write_cache=",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
     assert_eq!(
         http(&addr, "POST", "/api/maintain?task=check", &[X], b"").0,
         200
