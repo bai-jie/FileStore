@@ -14,7 +14,7 @@ use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::data::{BlobId, DataLayer, Options};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
-use filestore_core::placement::{Intent, Locations};
+use filestore_core::placement::Intent;
 use filestore_core::policy_store::{self, StoredPolicy};
 use filestore_core::storage::{Config, builtin_drivers};
 
@@ -89,6 +89,8 @@ enum LocationCommand {
     },
     /// 列出存储位置
     List,
+    /// 接入并检查每个存储位置的状态：在线与否、空间
+    Status,
     /// 设置存储位置的标签（整体替换）或意图
     Set {
         name: String,
@@ -162,36 +164,44 @@ fn open_meta(db: &Option<PathBuf>, must_exist: bool) -> Result<Arc<Meta>, Failur
     Ok(Arc::new(Meta::open(path).map_err(|e| e.to_string())?))
 }
 
-fn open_layer(db: &Option<PathBuf>) -> Result<DataLayer, Failure> {
-    open_all(db).map(|(_, l)| l)
+struct Opened {
+    meta: Arc<Meta>,
+    layer: Arc<DataLayer>,
+    attached: locations::Attached,
+    live: Arc<locations::LiveLocations>,
 }
 
-fn open_all(db: &Option<PathBuf>) -> Result<(Arc<Meta>, DataLayer), Failure> {
+fn open_layer(db: &Option<PathBuf>) -> Result<DataLayer, Failure> {
+    let o = open_all(db)?;
+    drop(o.live);
+    Arc::try_unwrap(o.layer).map_err(|_| "内部错误：数据层仍被引用".to_string())
+}
+
+fn open_all(db: &Option<PathBuf>) -> Result<Opened, Failure> {
     let meta = open_meta(db, true)?;
-    let attached = locations::attach_all(&meta, &builtin_drivers()).map_err(|e| e.to_string())?;
+    let mut attached =
+        locations::attach_all(&meta, &builtin_drivers()).map_err(|e| e.to_string())?;
     for (name, reason) in &attached.problems {
         eprintln!("警告：存储位置 {name} 没有接入：{reason}");
     }
-    let view = locations::view(&meta, &attached).map_err(|e| e.to_string())?;
+    let live = Arc::new(locations::LiveLocations::new(meta.clone(), &attached));
+    // 数据层要拿走存储位置，管理句柄留在 `attached` 里供后台探测用。
+    let stores = std::mem::take(&mut attached.stores);
     let layer = DataLayer::new(
         meta.clone(),
-        attached.stores,
+        stores,
         Arc::new(SystemClock),
         Options::default(),
     )
     .map_err(|e| e.to_string())?
     .with_policy(Arc::new(StoredPolicy(meta.clone())))
-    .with_locations(Arc::new(FixedView(view)));
-    Ok((meta, layer))
-}
-
-/// 这次进程里不会变的位置视图。
-struct FixedView(Vec<filestore_core::placement::LocationInfo>);
-
-impl Locations for FixedView {
-    fn locations(&self) -> Vec<filestore_core::placement::LocationInfo> {
-        self.0.clone()
-    }
+    .with_locations(live.clone());
+    Ok(Opened {
+        meta,
+        layer: Arc::new(layer),
+        attached,
+        live,
+    })
 }
 
 fn blob_id(s: &str) -> Result<BlobId, Failure> {
@@ -270,6 +280,40 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 );
             }
         }
+        Command::Location(LocationCommand::Status) => {
+            let o = open_all(&cli.db)?;
+            for (_, m) in &o.attached.managed {
+                m.probe();
+            }
+            use filestore_core::placement::Locations;
+            for l in o.live.locations() {
+                let h = o
+                    .attached
+                    .managed
+                    .iter()
+                    .find(|(id, _)| *id == l.id)
+                    .map(|(_, m)| m.health());
+                let space = h.as_ref().map(|h| h.space()).unwrap_or((None, None));
+                println!(
+                    "{}  {}  {}  总 {}  可用 {}{}",
+                    l.name,
+                    if l.observed == filestore_core::placement::Observed::Online {
+                        "在线"
+                    } else {
+                        "离线"
+                    },
+                    locations::intent_name(l.intent),
+                    space.0.map_or("未知".into(), |v| v.to_string()),
+                    space.1.map_or("未知".into(), |v| v.to_string()),
+                    h.and_then(|h| h.last_error())
+                        .map(|e| format!("  最近错误：{e}"))
+                        .unwrap_or_default()
+                );
+            }
+            for (name, reason) in &o.attached.problems {
+                println!("{name}  没有接入：{reason}");
+            }
+        }
         Command::Location(LocationCommand::Set {
             name,
             tags,
@@ -299,10 +343,34 @@ fn run(cli: Cli) -> Result<(), Failure> {
             mountpoint,
             allow_other,
         } => {
-            let (meta, layer) = open_all(&cli.db)?;
+            let o = open_all(&cli.db)?;
             let fs = Arc::new(
-                filestore_core::naming::Fs::new(meta, Arc::new(layer), Arc::new(SystemClock))
-                    .map_err(|e| e.to_string())?,
+                filestore_core::naming::Fs::new(
+                    o.meta.clone(),
+                    o.layer.clone(),
+                    Arc::new(SystemClock),
+                )
+                .map_err(|e| e.to_string())?,
+            );
+            // 后台维护：探测离线的位置、状态变化时立即调和、定期调和和回收。
+            let maintainer = filestore_core::maintenance::Maintainer::start(
+                o.layer.clone(),
+                o.attached.managed.iter().map(|(_, m)| m.clone()).collect(),
+                o.live.clone(),
+                Default::default(),
+                |e| {
+                    use filestore_core::maintenance::Event;
+                    match e {
+                        Event::ViewChanged => eprintln!("存储位置状态有变化，开始调和"),
+                        Event::Reconciled(r) if r.copied + r.removed + r.failed > 0 => eprintln!(
+                            "调和：复制 {}，移除 {}，未满足 {}，出错 {}",
+                            r.copied, r.removed, r.unsatisfied, r.failed
+                        ),
+                        Event::Reclaimed(n) if n > 0 => eprintln!("回收了 {n} 个 object"),
+                        Event::Failed(m) => eprintln!("后台任务出错：{m}"),
+                        _ => {}
+                    }
+                },
             );
             // Ctrl-C 和终止信号：请内核卸载，挂载调用随之返回，剩余数据在返回后刷出。
             let target = mountpoint.clone();
@@ -313,11 +381,13 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     .status();
             })
             .map_err(|e| e.to_string())?;
-            filestore_fuse::mount(fs, &mountpoint, allow_other).map_err(|e| e.to_string())?;
+            let r = filestore_fuse::mount(fs, &mountpoint, allow_other).map_err(|e| e.to_string());
+            maintainer.stop();
+            r?;
         }
         Command::File(cmd) => {
-            let (meta, layer) = open_all(&cli.db)?;
-            let fs = filestore_core::naming::Fs::new(meta, Arc::new(layer), Arc::new(SystemClock))
+            let o = open_all(&cli.db)?;
+            let fs = filestore_core::naming::Fs::new(o.meta, o.layer, Arc::new(SystemClock))
                 .map_err(|e| e.to_string())?;
             files::run(&fs, cmd)?;
         }

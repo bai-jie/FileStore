@@ -12,6 +12,7 @@ use crate::clock::Clock;
 use crate::data::DataError;
 use crate::meta::Meta;
 use crate::placement::{Intent, LocationInfo, Observed, Tags};
+use crate::storage::managed::{Health, ManagedOptions, ManagedStore};
 use crate::storage::{Config, Driver, LocationId, ObjectStore};
 use crate::util::{hex, random16};
 
@@ -272,9 +273,81 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
         .collect())
 }
 
+/// 运行时的位置视图：记录里的标签和意图（短暂缓存），加上各位置当前的健康状态和空间。
+/// 接入失败的位置、离线的位置都是离线。
+pub struct LiveLocations {
+    meta: Arc<Meta>,
+    health: Vec<(LocationId, Arc<Health>)>,
+    cache: std::sync::Mutex<Option<(std::time::Instant, Vec<LocationRecord>)>>,
+    ttl: std::time::Duration,
+}
+
+impl LiveLocations {
+    pub fn new(meta: Arc<Meta>, attached: &Attached) -> Self {
+        Self {
+            meta,
+            health: attached
+                .managed
+                .iter()
+                .map(|(id, m)| (*id, m.health()))
+                .collect(),
+            cache: std::sync::Mutex::new(None),
+            ttl: std::time::Duration::from_secs(1),
+        }
+    }
+
+    /// 让下次取视图时重新读记录（改了标签或意图之后）。
+    pub fn invalidate(&self) {
+        *self.cache.lock().unwrap() = None;
+    }
+
+    fn records(&self) -> Vec<LocationRecord> {
+        let mut c = self.cache.lock().unwrap();
+        if let Some((at, recs)) = c.as_ref()
+            && at.elapsed() < self.ttl
+        {
+            return recs.clone();
+        }
+        let recs = list(&self.meta).unwrap_or_default();
+        *c = Some((std::time::Instant::now(), recs.clone()));
+        recs
+    }
+}
+
+impl crate::placement::Locations for LiveLocations {
+    fn locations(&self) -> Vec<LocationInfo> {
+        self.records()
+            .into_iter()
+            .map(|r| {
+                let h = self
+                    .health
+                    .iter()
+                    .find(|(id, _)| *id == r.id)
+                    .map(|(_, h)| h);
+                let online = h.is_some_and(|h| h.online());
+                LocationInfo {
+                    id: r.id,
+                    name: r.name,
+                    tags: r.tags,
+                    intent: r.intent,
+                    observed: if online {
+                        Observed::Online
+                    } else {
+                        Observed::Offline
+                    },
+                    free: h.and_then(|h| h.space().1),
+                }
+            })
+            .collect()
+    }
+}
+
 /// 启动时接入的结果。
 pub struct Attached {
+    /// 数据层用的存储位置（已经包上并发限制和健康状态）。
     pub stores: Vec<(LocationId, Arc<dyn ObjectStore>)>,
+    /// 同一批位置的管理句柄，后台探测和位置视图用。
+    pub managed: Vec<(LocationId, Arc<ManagedStore>)>,
     /// 没能接入的位置及原因。数据层只会用接入成功的位置。
     pub problems: Vec<(String, String)>,
 }
@@ -283,6 +356,7 @@ pub struct Attached {
 pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, ControlError> {
     let mut out = Attached {
         stores: Vec::new(),
+        managed: Vec::new(),
         problems: Vec::new(),
     };
     for rec in list(meta)? {
@@ -310,7 +384,11 @@ pub fn attach_all(meta: &Meta, drivers: &[Arc<dyn Driver>]) -> Result<Attached, 
             }
         })();
         match attempt {
-            Ok(store) => out.stores.push((rec.id, store)),
+            Ok(store) => {
+                let m = Arc::new(ManagedStore::new(store, ManagedOptions::default()));
+                out.stores.push((rec.id, m.clone()));
+                out.managed.push((rec.id, m));
+            }
             Err(reason) => out.problems.push((rec.name, reason)),
         }
     }

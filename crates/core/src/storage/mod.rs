@@ -2,6 +2,7 @@
 
 mod error;
 pub mod local;
+pub mod managed;
 pub mod memory;
 mod types;
 

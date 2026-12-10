@@ -173,6 +173,12 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     }
     assert!(ok(&db, &["location", "list"], None).contains("disk=1"));
 
+    let status = ok(&db, &["location", "status"], None);
+    assert!(
+        status.contains("d0") && status.contains("d1") && status.contains("在线"),
+        "{status}"
+    );
+
     // 默认一份。
     let id = ok(&db, &["blob", "create"], None).trim().to_string();
     let payload: Vec<u8> = (0..2500u32).map(|i| (i % 253) as u8).collect();
