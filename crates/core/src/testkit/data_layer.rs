@@ -11,7 +11,7 @@ use std::time::Duration;
 use proptest::prelude::*;
 
 use crate::clock::{ManualClock, Timestamp};
-use crate::data::{BlobId, DataError, DataLayer, Options};
+use crate::data::{BlobId, CompactOutcome, DataError, DataLayer, Options};
 use crate::meta::Meta;
 use crate::storage::memory::{Control, MemoryStore, Op};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
@@ -53,6 +53,10 @@ pub enum Action {
     UseDeleted {
         pick: usize,
     },
+    /// 整理这个 blob 的所有 tile（不看触发条件）；内容必须不变，tile 里不再有被遮蔽的 slice。
+    Compact {
+        blob: usize,
+    },
     /// 丢掉所有内存状态重新打开，未刷出的写入丢失。
     Restart,
     /// 让时间走过租约和宽限期，再回收。
@@ -71,8 +75,9 @@ pub fn actions_strategy() -> impl Strategy<Value = Vec<Action>> {
         2 => blob.clone().prop_map(|blob| Action::Length { blob }),
         4 => blob.clone().prop_map(|blob| Action::Flush { blob }),
         1 => blob.clone().prop_map(|blob| Action::FlushFailing { blob }),
-        1 => blob.prop_map(|blob| Action::Delete { blob }),
+        1 => blob.clone().prop_map(|blob| Action::Delete { blob }),
         1 => (0usize..8).prop_map(|pick| Action::UseDeleted { pick }),
+        2 => blob.clone().prop_map(|blob| Action::Compact { blob }),
         2 => Just(Action::Restart),
         2 => Just(Action::Reclaim),
     ];
@@ -90,38 +95,54 @@ pub struct Env {
     store: Arc<MemoryStore>,
     control: Control,
     clock: ManualClock,
+    compact_threshold: usize,
     pub layer: DataLayer,
 }
 
 impl Env {
     pub fn new() -> Self {
+        Self::with_compact_threshold(3)
+    }
+
+    /// 刷出之后 tile 里的 slice 数达到 `threshold` 就自动整理。
+    pub fn with_compact_threshold(threshold: usize) -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
         meta.init_tile_size(TILE_SIZE).unwrap();
         let (store, control) = MemoryStore::standalone(None);
         let store = Arc::new(store);
         let clock = ManualClock::new(Timestamp(1_000_000));
-        let layer = Self::layer(&meta, &store, &clock);
+        let layer = Self::layer(&meta, &store, &clock, threshold);
         Env {
             meta,
             store,
             control,
             clock,
+            compact_threshold: threshold,
             layer,
         }
     }
 
-    fn layer(meta: &Arc<Meta>, store: &Arc<MemoryStore>, clock: &ManualClock) -> DataLayer {
+    fn layer(
+        meta: &Arc<Meta>,
+        store: &Arc<MemoryStore>,
+        clock: &ManualClock,
+        threshold: usize,
+    ) -> DataLayer {
         let stores: Vec<(LocationId, Arc<dyn ObjectStore>)> =
             vec![(LocationId([1; 16]), store.clone() as Arc<dyn ObjectStore>)];
         let options = Options {
             max_object_size: MAX_OBJECT_SIZE,
+            // 很低的触发条件，让随机测试里也会自动整理。
+            compact_slice_threshold: threshold,
+            // 阈值取最大值表示关闭自动整理：占比条件也一并关掉。
+            compact_garbage_ratio: if threshold == usize::MAX { 2.0 } else { 0.5 },
             ..Options::default()
         };
         DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options).unwrap()
     }
 
     pub fn restart(&mut self) {
-        self.layer = Self::layer(&self.meta, &self.store, &self.clock);
+        self.layer = Self::layer(&self.meta, &self.store, &self.clock, self.compact_threshold);
     }
 
     pub fn control(&self) -> &Control {
@@ -132,6 +153,58 @@ impl Env {
     pub fn reclaim_everything(&self) -> usize {
         self.clock.advance(Duration::from_secs(3600));
         self.layer.reclaim().unwrap()
+    }
+
+    /// 独立算一遍每个 tile 里 slice 的总长度和可见字节数，以及每个 object 的可见字节数。
+    /// 用最朴素的做法：按序号从小到大把 slice 涂到逐字节的数组上。
+    pub fn visible_accounting(&self) -> Result<VisibleAccounting, String> {
+        type Row = (Vec<u8>, i64, i64, i64, Vec<u8>, i64);
+        let (rows, recorded): (Vec<Row>, Vec<(Vec<u8>, i64)>) = self
+            .meta
+            .with(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT blob_id, tile_idx, blob_offset, length, object_id, seq FROM slices ORDER BY blob_id, tile_idx, seq",
+                )?;
+                let rows: Vec<Row> = stmt
+                    .query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                let mut stmt = c.prepare("SELECT object_id, live_bytes FROM objects")?;
+                let recorded: Vec<(Vec<u8>, i64)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                Ok((rows, recorded))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut tiles: std::collections::BTreeMap<(Vec<u8>, i64), (u64, Vec<Option<Vec<u8>>>)> =
+            Default::default();
+        for (blob, tile, off, len, oid, _seq) in rows {
+            let entry = tiles.entry((blob, tile)).or_insert((0, vec![None; 256]));
+            entry.0 += len as u64;
+            for p in off..off + len {
+                entry.1[p as usize] = Some(oid.clone());
+            }
+        }
+        let mut per_tile = Vec::new();
+        let mut per_object: std::collections::HashMap<Vec<u8>, i64> = Default::default();
+        for ((blob, tile), (total, painted)) in tiles {
+            let mut visible = 0u64;
+            for oid in painted.into_iter().flatten() {
+                visible += 1;
+                *per_object.entry(oid).or_default() += 1;
+            }
+            per_tile.push((blob, tile, total, visible));
+        }
+        for (oid, live) in recorded {
+            let expected = per_object.get(&oid).copied().unwrap_or(0);
+            if live != expected {
+                return Err(format!(
+                    "object 的 live_bytes 是 {live}，实际可见 {expected}"
+                ));
+            }
+        }
+        Ok(VisibleAccounting { per_tile })
     }
 
     /// 回收之后：存储位置里的 object 恰好等于元数据里记录的 object，待删除表为空。
@@ -190,6 +263,11 @@ impl Env {
     }
 }
 
+/// 每个 tile 的（blob、tile 编号、slice 总长度、可见字节数）。
+pub struct VisibleAccounting {
+    pub per_tile: Vec<(Vec<u8>, i64, u64, u64)>,
+}
+
 fn set_len(v: &mut Vec<u8>, len: usize) {
     v.resize(len, 0);
 }
@@ -215,6 +293,8 @@ pub fn run_actions(actions: &[Action]) -> Result<(), String> {
     let mut deleted: Vec<BlobId> = Vec::new();
 
     for (step, action) in actions.iter().enumerate() {
+        env.visible_accounting()
+            .map_err(|e| format!("第 {step} 步之前：{e}"))?;
         match action {
             Action::Create => {
                 let id = env
@@ -271,6 +351,7 @@ pub fn run_actions(actions: &[Action]) -> Result<(), String> {
             | Action::Truncate { blob, .. }
             | Action::Length { blob }
             | Action::Flush { blob }
+            | Action::Compact { blob }
             | Action::FlushFailing { blob }
             | Action::Delete { blob } => {
                 if live.is_empty() {
@@ -317,6 +398,30 @@ pub fn run_actions(actions: &[Action]) -> Result<(), String> {
                             .map_err(|e| format!("第 {step} 步 flush：{e}"))?;
                         b.durable = b.current.clone();
                     }
+                    Action::Compact { .. } => {
+                        env.layer
+                            .compact_blob(b.id, true)
+                            .map_err(|e| format!("第 {step} 步 compact：{e}"))?;
+                        // 整理不改变内容。
+                        check(
+                            step,
+                            "整理之后的内容",
+                            env.layer.read_at(b.id, 0, 1000),
+                            Ok(b.current.clone()),
+                        )?;
+                        // 整理之后这个 blob 的每个 tile 里都没有被遮蔽的部分。
+                        let acct = env
+                            .visible_accounting()
+                            .map_err(|e| format!("第 {step} 步：{e}"))?;
+                        for (blob, tile, total, visible) in acct.per_tile {
+                            if blob == b.id.0 && total != visible {
+                                return Err(format!(
+                                    "第 {step} 步 整理之后 tile {tile} 里还有 {} 字节被遮蔽",
+                                    total - visible
+                                ));
+                            }
+                        }
+                    }
                     Action::FlushFailing { .. } => {
                         env.control()
                             .fail_next(Op::Put, StorageError::Transient("注入".into()), 1);
@@ -345,6 +450,8 @@ pub fn run_actions(actions: &[Action]) -> Result<(), String> {
         }
     }
 
+    env.visible_accounting()
+        .map_err(|e| format!("收尾前：{e}"))?;
     // 收尾：重启一次，核对每个 blob 的完整内容、长度，再回收并检查不泄漏。
     env.restart();
     for b in &mut live {
@@ -431,6 +538,84 @@ mod tests {
         assert!(env.reclaim_everything() > 0);
         assert_eq!(env.control().object_count(), 0);
         env.check_no_leaks().unwrap();
+    }
+
+    #[test]
+    fn compaction_gives_way_to_a_write_that_lands_meanwhile() {
+        let env = Env::with_compact_threshold(usize::MAX);
+        let id = env.layer.create().unwrap();
+        // 三次写入造成重叠的 slice，值得整理。
+        for (off, byte) in [(0u64, 1u8), (2, 2), (4, 3)] {
+            env.layer.write_at(id, off, &[byte; 6]).unwrap();
+            env.layer.flush(id).unwrap();
+        }
+        let expected_before = env.layer.read_at(id, 0, 20).unwrap();
+        // 整理写完新 object、提交之前，另一个写入刷出并提交了。
+        *env.layer.after_compact_upload.lock().unwrap() = Some(Box::new(move |layer| {
+            layer.write_at(id, 1, &[9, 9]).unwrap();
+            layer.flush(id).unwrap();
+        }));
+        assert_eq!(
+            env.layer.compact_tile(id, 0, true),
+            Ok(CompactOutcome::Conflict)
+        );
+        // 新的写入没有被整理冲掉。
+        let mut expected = expected_before;
+        expected[1] = 9;
+        expected[2] = 9;
+        assert_eq!(env.layer.read_at(id, 0, 20).unwrap(), expected);
+        // 放弃的整理留下的 object 由登记回收，不泄漏。
+        env.reclaim_everything();
+        env.check_no_leaks().unwrap();
+        // 之后再整理就成功，内容不变。
+        assert_eq!(
+            env.layer.compact_tile(id, 0, true),
+            Ok(CompactOutcome::Compacted)
+        );
+        assert_eq!(env.layer.read_at(id, 0, 20).unwrap(), expected);
+    }
+
+    #[test]
+    fn compaction_keeps_holes_and_removes_shadowed_bytes() {
+        let env = Env::with_compact_threshold(usize::MAX);
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, &[1; 4]).unwrap();
+        env.layer.flush(id).unwrap();
+        env.layer.write_at(id, 10, &[2; 4]).unwrap();
+        env.layer.flush(id).unwrap();
+        env.layer.write_at(id, 0, &[3; 4]).unwrap();
+        env.layer.flush(id).unwrap();
+        let before = env.layer.read_at(id, 0, 14).unwrap();
+        assert_eq!(
+            env.layer.compact_tile(id, 0, true),
+            Ok(CompactOutcome::Compacted)
+        );
+        assert_eq!(env.layer.read_at(id, 0, 14).unwrap(), before);
+        // 两段可见数据，中间的空洞没有被填成数据：两个 object。
+        env.reclaim_everything();
+        assert_eq!(env.control().object_count(), 2);
+        // 已经整理好的 tile 不会反复整理。
+        assert_eq!(
+            env.layer.compact_tile(id, 0, true),
+            Ok(CompactOutcome::NotNeeded)
+        );
+    }
+
+    #[test]
+    fn automatic_compaction_follows_the_thresholds() {
+        let env = Env::new();
+        let id = env.layer.create().unwrap();
+        for i in 0..6u8 {
+            env.layer.write_at(id, 0, &[i; 4]).unwrap();
+            env.layer.flush(id).unwrap();
+        }
+        // 阈值是 3：刷出之后会自动整理，tile 里不会堆到 6 个 slice。
+        let slices: i64 = env
+            .meta
+            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM slices", [], |r| r.get(0))?))
+            .unwrap();
+        assert!(slices <= 3, "slice 数 {slices}");
+        assert_eq!(env.layer.read_at(id, 0, 4).unwrap(), vec![5; 4]);
     }
 
     #[test]

@@ -1,0 +1,216 @@
+//! 整理（compaction）：把一个 tile 里碎片化、相互遮蔽的 slice 合并成互不重叠的完整 object。
+//!
+//! 乐观提交：先读 tile 的 slice 和版本，写好新 object，再在事务里检查版本没变才切换；
+//! 版本变了（期间有写入或截断）就放弃，新 object 由待删除表里的登记回收。
+
+use std::collections::HashMap;
+
+use rusqlite::{OptionalExtension, params};
+
+use super::resolve::resolve;
+use super::{
+    BlobId, DataError, DataLayer, SliceRow, release_unreferenced, require_blob, tile_rows, ts,
+};
+use crate::storage::ObjectId;
+
+/// 一次整理的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactOutcome {
+    /// 已经整理，旧 object 进入待删除表。
+    Compacted,
+    /// 不需要整理（没达到触发条件，或整理之后也不会更好）。
+    NotNeeded,
+    /// 这个 tile 没有 slice。
+    Empty,
+    /// 整理期间这个 tile 被改动，放弃了这次整理。
+    Conflict,
+}
+
+impl DataLayer {
+    /// 整理一个 tile。`force` 为真时不看触发条件，只要整理之后会更好就整理。
+    pub fn compact_tile(
+        &self,
+        id: BlobId,
+        tile: u64,
+        force: bool,
+    ) -> Result<CompactOutcome, DataError> {
+        let tile_size = self.tile_size;
+        let (start, end) = (tile * tile_size, (tile + 1) * tile_size);
+
+        // 1. 读 tile 当前的 slice 和版本。
+        let snapshot = self.meta.with(|c| {
+            let tx = c.transaction()?;
+            require_blob(&tx, id)?;
+            let version: Option<i64> = tx
+                .query_row(
+                    "SELECT version FROM tile_state WHERE blob_id=?1 AND tile_idx=?2",
+                    params![id.0.as_slice(), tile as i64],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok((version, tile_rows(&tx, id, tile)?))
+        })?;
+        let (version, rows) = snapshot;
+        let Some(version) = version else {
+            return Ok(CompactOutcome::Empty);
+        };
+        if rows.is_empty() {
+            return Ok(CompactOutcome::Empty);
+        }
+
+        // 2. 算出整理之后的样子：可见部分合并成连续的段，空洞保持为空洞。
+        let spans: Vec<_> = rows.iter().map(SliceRow::span).collect();
+        let segments = resolve(&spans, start, end);
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for seg in &segments {
+            match runs.last_mut() {
+                Some((s, len)) if *s + *len == seg.start => *len += seg.len,
+                _ => runs.push((seg.start, seg.len)),
+            }
+        }
+        let visible: u64 = runs.iter().map(|(_, l)| *l).sum();
+        let total: u64 = rows.iter().map(|r| r.length).sum();
+        let garbage = total - visible;
+        let new_count: u64 = runs
+            .iter()
+            .map(|(_, l)| l.div_ceil(self.options.max_object_size))
+            .sum();
+
+        let triggered = rows.len() >= self.options.compact_slice_threshold
+            || (total > 0 && garbage as f64 / total as f64 >= self.options.compact_garbage_ratio);
+        if !force && !triggered {
+            return Ok(CompactOutcome::NotNeeded);
+        }
+        if garbage == 0 && rows.len() as u64 <= new_count {
+            return Ok(CompactOutcome::NotNeeded);
+        }
+
+        // 3. 读出可见数据，写成新 object。
+        let mut fetched: HashMap<ObjectId, Vec<u8>> = HashMap::new();
+        let mut new_data: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (run_start, run_len) in &runs {
+            let mut buf = vec![0u8; *run_len as usize];
+            for seg in segments
+                .iter()
+                .filter(|s| s.start >= *run_start && s.start < run_start + run_len)
+            {
+                let row = &rows[seg.slice];
+                if !fetched.contains_key(&row.object_id) {
+                    let data = self.fetch_object(row)?;
+                    fetched.insert(row.object_id, data);
+                }
+                let data = &fetched[&row.object_id];
+                let from = seg.object_offset as usize;
+                let dst = (seg.start - run_start) as usize;
+                buf[dst..dst + seg.len as usize]
+                    .copy_from_slice(&data[from..from + seg.len as usize]);
+            }
+            new_data.push((*run_start, buf));
+        }
+        let mut uploaded = Vec::new();
+        for (run_start, buf) in &new_data {
+            for (chunk_start, chunk) in self.split(*run_start, buf) {
+                uploaded.push(self.upload(chunk_start, chunk)?);
+            }
+        }
+
+        #[cfg(test)]
+        {
+            // 先取出再调用，不能在持有锁的时候执行挂钩（挂钩里的刷出会再次进入这里）。
+            let hook = self.after_compact_upload.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
+
+        // 4. 提交：版本没变才切换。
+        let old_objects: Vec<ObjectId> = {
+            let mut v: Vec<_> = rows.iter().map(|r| r.object_id).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let grace_due = ts(self.clock.now().plus(self.options.gc_grace));
+        self.meta.with(|c| {
+            let tx = c.transaction()?;
+            require_blob(&tx, id)?;
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT version FROM tile_state WHERE blob_id=?1 AND tile_idx=?2",
+                    params![id.0.as_slice(), tile as i64],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if current != Some(version) {
+                return Ok(CompactOutcome::Conflict);
+            }
+            for u in &uploaded {
+                let n = tx.execute(
+                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
+                    params![u.object_id.0.as_slice(), u.location.0.as_slice()],
+                )?;
+                if n == 0 {
+                    return Err(DataError::RegistrationLost);
+                }
+                tx.execute(
+                    "INSERT INTO objects(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
+                     VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
+                    params![u.object_id.0.as_slice(), u.len as i64, u.checksum],
+                )?;
+                tx.execute(
+                    "INSERT INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, NULL)",
+                    params![u.object_id.0.as_slice(), u.location.0.as_slice()],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM slices WHERE blob_id=?1 AND tile_idx=?2",
+                params![id.0.as_slice(), tile as i64],
+            )?;
+            for (i, u) in uploaded.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO slices(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                    params![
+                        id.0.as_slice(),
+                        tile as i64,
+                        u.blob_offset as i64,
+                        u.len as i64,
+                        u.object_id.0.as_slice(),
+                        i as i64 + 1
+                    ],
+                )?;
+            }
+            // 整理不是用户的写入，不更新最后写入时间。
+            tx.execute(
+                "UPDATE tile_state SET version = version + 1 WHERE blob_id=?1 AND tile_idx=?2",
+                params![id.0.as_slice(), tile as i64],
+            )?;
+            release_unreferenced(&tx, &old_objects, grace_due)?;
+            tx.commit()?;
+            Ok(CompactOutcome::Compacted)
+        })
+    }
+
+    /// 整理一个 blob 里所有 slice 的 tile，返回实际整理了几个。
+    pub fn compact_blob(&self, id: BlobId, force: bool) -> Result<usize, DataError> {
+        let tiles: Vec<u64> = self.meta.with(|c| {
+            require_blob(&c.transaction()?, id)?;
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT tile_idx FROM slices WHERE blob_id=?1 ORDER BY tile_idx",
+            )?;
+            let rows = stmt.query_map(params![id.0.as_slice()], |r| r.get::<_, i64>(0))?;
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(row? as u64);
+            }
+            Ok(v)
+        })?;
+        let mut done = 0;
+        for tile in tiles {
+            if self.compact_tile(id, tile, force)? == CompactOutcome::Compacted {
+                done += 1;
+            }
+        }
+        Ok(done)
+    }
+}

@@ -4,12 +4,13 @@
 //! 读时解析 slice 遮蔽、截断、删除，以及最小的回收。没有整理、副本调和、缓存，
 //! 写入固定选第一个可用的存储位置。
 
+mod compact;
 mod error;
 mod extents;
 mod resolve;
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,6 +22,7 @@ use crate::meta::Meta;
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
 
+pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;
 use resolve::{SliceSpan, resolve};
@@ -60,6 +62,10 @@ pub struct Options {
     pub lease: Duration,
     /// 不再被引用的 object，多久后才物理删除（给正在读的人留的宽限期）。
     pub gc_grace: Duration,
+    /// 一个 tile 内的 slice 数达到这个值就值得整理。
+    pub compact_slice_threshold: usize,
+    /// 一个 tile 内被遮蔽或截掉的字节占比达到这个值就值得整理。
+    pub compact_garbage_ratio: f64,
 }
 
 impl Default for Options {
@@ -69,6 +75,8 @@ impl Default for Options {
             max_object_size: 8 * 1024 * 1024,
             lease: Duration::from_secs(10 * 60),
             gc_grace: Duration::from_secs(5 * 60),
+            compact_slice_threshold: 16,
+            compact_garbage_ratio: 0.5,
         }
     }
 }
@@ -88,6 +96,9 @@ pub struct DataLayer {
     tile_size: u64,
     options: Options,
     blobs: Mutex<HashMap<BlobId, Arc<Mutex<BlobState>>>>,
+    /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
+    #[cfg(test)]
+    pub(crate) after_compact_upload: Mutex<Option<Box<dyn Fn(&DataLayer) + Send>>>,
 }
 
 fn ts(t: crate::clock::Timestamp) -> i64 {
@@ -117,6 +128,8 @@ impl DataLayer {
             tile_size,
             options,
             blobs: Mutex::default(),
+            #[cfg(test)]
+            after_compact_upload: Mutex::new(None),
         })
     }
 
@@ -283,24 +296,22 @@ impl DataLayer {
                 v
             };
             let mut candidates = Vec::new();
-            for (rowid, oid, off, len) in cut {
-                let removed = if off >= new_len {
+            let mut touched = BTreeSet::new();
+            for (rowid, oid, off, _len) in cut {
+                if off >= new_len {
                     tx.execute("DELETE FROM slices WHERE rowid=?1", params![rowid])?;
-                    len
                 } else {
-                    let kept = new_len - off;
                     tx.execute(
                         "UPDATE slices SET length=?1 WHERE rowid=?2",
-                        params![kept as i64, rowid],
+                        params![(new_len - off) as i64, rowid],
                     )?;
-                    len - kept
-                };
-                tx.execute(
-                    "UPDATE objects SET live_bytes = live_bytes - ?1 WHERE object_id=?2",
-                    params![removed as i64, oid.0.as_slice()],
-                )?;
+                }
+                touched.insert(off / tile_size);
                 bump_tile(&tx, id, off / tile_size, ts(now))?;
                 candidates.push(oid);
+            }
+            for tile in touched {
+                recompute_live_bytes(&tx, id, tile, tile_size)?;
             }
             tx.execute(
                 "UPDATE blobs SET length=?1 WHERE blob_id=?2",
@@ -327,6 +338,7 @@ impl DataLayer {
             return Ok(());
         }
         let mut uploaded = Vec::new();
+        let mut touched = BTreeSet::new();
         for (start, data) in st.buffer.iter() {
             for (chunk_start, chunk) in self.split(start, data) {
                 uploaded.push(self.upload(chunk_start, chunk)?);
@@ -375,6 +387,10 @@ impl DataLayer {
                     ],
                 )?;
                 bump_tile(&tx, id, tile, ts(now))?;
+                touched.insert(tile);
+            }
+            for tile in &touched {
+                recompute_live_bytes(&tx, id, *tile, tile_size)?;
             }
             tx.execute(
                 "UPDATE blobs SET length=?1 WHERE blob_id=?2",
@@ -384,6 +400,10 @@ impl DataLayer {
             Ok(())
         })?;
         st.buffer.clear();
+        // 刷出之后 slice 堆积的 tile 马上整理；整理失败不影响这次刷出，留给之后的维护。
+        for tile in touched {
+            let _ = self.compact_tile(id, tile, false);
+        }
         Ok(())
     }
 
@@ -626,6 +646,17 @@ struct SliceRow {
     stored_size: u64,
 }
 
+impl SliceRow {
+    fn span(&self) -> SliceSpan {
+        SliceSpan {
+            blob_offset: self.blob_offset,
+            length: self.length,
+            object_offset: self.object_offset,
+            seq: self.seq,
+        }
+    }
+}
+
 fn to16(v: Vec<u8>) -> Result<[u8; 16], DataError> {
     v.try_into()
         .map_err(|_| DataError::Meta("id 长度不是 16 字节".into()))
@@ -650,6 +681,62 @@ fn object_ids(tx: &Transaction<'_>, id: BlobId) -> Result<Vec<ObjectId>, DataErr
         v.push(ObjectId(to16(row?)?));
     }
     Ok(v)
+}
+
+/// 按遮蔽关系重新计算该 tile 里每个 object 仍然可见的字节数。
+fn recompute_live_bytes(
+    tx: &Transaction<'_>,
+    id: BlobId,
+    tile: u64,
+    tile_size: u64,
+) -> Result<(), DataError> {
+    let rows = tile_rows(tx, id, tile)?;
+    let spans: Vec<SliceSpan> = rows.iter().map(SliceRow::span).collect();
+    let mut live: HashMap<ObjectId, u64> = rows.iter().map(|r| (r.object_id, 0)).collect();
+    for seg in resolve(&spans, tile * tile_size, (tile + 1) * tile_size) {
+        *live.get_mut(&rows[seg.slice].object_id).unwrap() += seg.len;
+    }
+    for (oid, bytes) in live {
+        tx.execute(
+            "UPDATE objects SET live_bytes=?1 WHERE object_id=?2",
+            params![bytes as i64, oid.0.as_slice()],
+        )?;
+    }
+    Ok(())
+}
+
+/// 一个 tile 里的全部 slice，连同所属 object 的校验信息。
+fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<SliceRow>, DataError> {
+    let mut stmt = c.prepare(
+        "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size
+         FROM slices s JOIN objects o ON o.object_id = s.object_id
+         WHERE s.blob_id=?1 AND s.tile_idx=?2",
+    )?;
+    let rows = stmt.query_map(params![id.0.as_slice(), tile as i64], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Vec<u8>>(4)?,
+            r.get::<_, u32>(5)?,
+            r.get::<_, i64>(6)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (bo, len, oo, seq, oid, checksum, stored) = row?;
+        out.push(SliceRow {
+            blob_offset: bo as u64,
+            length: len as u64,
+            object_offset: oo as u64,
+            seq: seq as u64,
+            object_id: ObjectId(to16(oid)?),
+            checksum,
+            stored_size: stored as u64,
+        });
+    }
+    Ok(out)
 }
 
 /// 记录该 tile 被改动：版本加一，更新最后写入时间。
