@@ -49,7 +49,7 @@ gc_queue(object_id, location_id, due_at, claimed)
 
 ## 删除 blob
 
-命名层只在没有打开的句柄时调用 `Delete(blob_id)`。数据层在一个事务里删除 blob 的 slice 和 tile 状态，并按引用跟踪规则回收 object。很大的 blob 可以分批删除：先把 blob 标记为删除中，再按 tile 逐批清理，崩溃后继续。
+命名层只在没有打开的句柄时调用 `Delete(blob_id)`。数据层在一个事务里删除 blob 的 slice 和 tile 状态，并按引用跟踪规则回收 object。很大的 blob 可以分批删除：先把 blob 标记为删除中，再按 tile 逐批清理，崩溃后继续。删除中的 blob 对外与已删除相同：除内部清理外，所有方法对它返回“不存在”，`List()` 不列出它。
 
 ## 面向用户的回收命令
 
