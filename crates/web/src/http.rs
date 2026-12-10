@@ -13,13 +13,19 @@ pub struct Request {
     pub query: HashMap<String, String>,
     pub headers: HashMap<String, String>,
     pub body: Box<dyn Read>,
+    pub body_len: u64,
 }
+
+/// 大响应体边读边写：长度，和把内容写到连接里的函数。
+pub type Streamer = (u64, Box<dyn FnOnce(&mut dyn Write) -> std::io::Result<()>>);
 
 pub struct Response {
     pub status: u16,
     pub content_type: String,
     pub extra: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// 有值时忽略 `body`，不把整个内容放进内存。
+    pub stream: Option<Streamer>,
 }
 
 impl Response {
@@ -29,6 +35,7 @@ impl Response {
             content_type: "application/json; charset=utf-8".into(),
             extra: vec![],
             body: body.into_bytes(),
+            stream: None,
         }
     }
 
@@ -130,12 +137,22 @@ pub fn read_request(stream: &TcpStream) -> Result<Request, u16> {
         query: parse_query(query),
         headers,
         body: Box::new(r.take(body_len)),
+        body_len,
     })
 }
 
-pub fn write_response(mut stream: &TcpStream, resp: &Response) {
+pub fn write_response(mut stream: &TcpStream, resp: Response) {
     let reason = match resp.status {
         200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        401 => "Unauthorized",
+        412 => "Precondition Failed",
+        416 => "Range Not Satisfiable",
+        423 => "Locked",
+        507 => "Insufficient Storage",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -148,14 +165,21 @@ pub fn write_response(mut stream: &TcpStream, resp: &Response) {
         "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
         resp.status,
         resp.content_type,
-        resp.body.len()
+        resp.stream.as_ref().map_or(resp.body.len() as u64, |s| s.0)
     );
     for (k, v) in &resp.extra {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(&resp.body);
+    match resp.stream {
+        Some((_, f)) => {
+            let _ = f(&mut stream);
+        }
+        None => {
+            let _ = stream.write_all(&resp.body);
+        }
+    }
 }
 
 #[cfg(test)]

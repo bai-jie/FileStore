@@ -3,6 +3,7 @@
 //! 只监听本机地址；写操作（非 GET）要带 `X-Requested-With: filestore` 头，
 //! 并且 `Host`、`Origin` 必须是本机地址，防止别的网页借浏览器发请求。没有登录。
 
+mod dav;
 mod http;
 mod json;
 
@@ -83,7 +84,7 @@ pub fn serve(svc: Arc<Services>, addr: &str) -> std::io::Result<Server> {
                             Ok(req) => handle(&svc, req),
                             Err(code) => Response::error(code, "bad request"),
                         };
-                        http::write_response(&stream, &resp);
+                        http::write_response(&stream, resp);
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -125,6 +126,9 @@ fn handle(svc: &Services, mut req: Request) -> Response {
             }
         }
     }
+    if req.path == "/dav" || req.path.starts_with("/dav/") {
+        return dav::handle(svc, req);
+    }
     if req.method != "GET"
         && req.headers.get("x-requested-with").map(String::as_str) != Some("filestore")
     {
@@ -139,6 +143,7 @@ fn handle(svc: &Services, mut req: Request) -> Response {
             content_type: "text/html; charset=utf-8".into(),
             extra: vec![],
             body: INDEX.as_bytes().to_vec(),
+            stream: None,
         };
     }
     let result = route(svc, &mut req);
@@ -442,6 +447,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                     format!("attachment; filename*=UTF-8''{}", encode_name(name)),
                 )],
                 body: data.map_err(fs_err)?,
+                stream: None,
             })
         }
         "/api/upload" => {
