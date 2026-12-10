@@ -8,7 +8,6 @@
   - [interface-layer.md](interface-layer.md) — 文件系统与进程、CLI 需要的能力、待设计事项
 - 命名层
   - [naming-layer.md](naming-layer.md) — inode、目录项、改名与删除时机、权限、打开的文件
-  - [benchmarks.md](benchmarks.md) — 第一版的粗略测量和发现的问题
 - 数据层
   - [data-layer.md](data-layer.md) — 数据模型、读写路径、整理、元数据表
   - [placement.md](placement.md) — 放置策略：副本要求、缓存、读写策略
@@ -23,3 +22,5 @@
   - 驱动管理：目前只在 [layering.md](layering.md) 的“驱动管理”一节中描述
 - 测试与验证
   - [testing.md](testing.md) — 参照模型、随机测试、崩溃与故障注入、构建顺序、端到端场景
+- 测量
+  - [benchmarks.md](benchmarks.md) — 第一版的粗略测量和发现的问题

@@ -183,6 +183,5 @@ fn main() {
 }
 
 fn tempfile_dir() -> std::path::PathBuf {
-    let p = std::env::temp_dir().join(format!("filestore-bench-{}", std::process::id()));
-    p
+    std::env::temp_dir().join(format!("filestore-bench-{}", std::process::id()))
 }
