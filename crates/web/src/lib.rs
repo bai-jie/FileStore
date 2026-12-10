@@ -85,6 +85,11 @@ pub fn serve(svc: Arc<Services>, addr: &str) -> std::io::Result<Server> {
                             Err(code) => Response::error(code, "bad request"),
                         };
                         http::write_response(&stream, resp);
+                        // 请求体没读完就关连接，系统会发 RST，客户端可能读不到响应：
+                        // 先关写端，再把对方还在发的内容有限地读掉。
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = std::io::copy(&mut (&stream).take(1 << 20), &mut std::io::sink());
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

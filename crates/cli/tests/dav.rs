@@ -43,6 +43,8 @@ fn start(db: &Path, auth: Option<&str>) -> (Server, String) {
             break r.trim_end_matches('/').to_string();
         }
     };
+    // 管道的读端不能提前关掉，否则服务往标准错误写日志会失败。
+    std::thread::spawn(move || for _ in lines.lines() {});
     (Server(child), addr)
 }
 
@@ -65,7 +67,8 @@ fn req(
     s.write_all(r.as_bytes()).unwrap();
     s.write_all(body).unwrap();
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw).unwrap();
+    s.read_to_end(&mut raw)
+        .unwrap_or_else(|e| panic!("{method} {target}: {e}"));
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
     let code = head.split_whitespace().nth(1).unwrap().parse().unwrap();
