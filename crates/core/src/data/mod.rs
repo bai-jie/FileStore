@@ -769,19 +769,38 @@ impl DataLayer {
             return Err(DataError::NoLocation);
         }
         let object_id = ObjectId(random16());
-        let mut done = Vec::new();
-        let mut last = DataError::NoLocation;
-        for loc in targets {
-            let store = self.store(loc).expect("视图已按 store 过滤");
-            let due = ts(self.clock.now().plus(self.options.lease));
+        // 先逐个登记，再并行写：各份副本落盘互不依赖，串行写会让多份副本的耗时相加。
+        let now_due = ts(self.clock.now().plus(self.options.lease));
+        for loc in &targets {
             self.meta.with(|c| {
                 c.execute(
                     "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                    params![object_id.0.as_slice(), loc.0.as_slice(), due],
+                    params![object_id.0.as_slice(), loc.0.as_slice(), now_due],
                 )?;
                 Ok(())
             })?;
-            match store.put(object_id, data) {
+        }
+        let results: Vec<(LocationId, Result<(), crate::storage::StorageError>)> =
+            if targets.len() == 1 {
+                let store = self.store(targets[0]).expect("视图已按 store 过滤");
+                vec![(targets[0], store.put(object_id, data))]
+            } else {
+                std::thread::scope(|sc| {
+                    let handles: Vec<_> = targets
+                        .iter()
+                        .map(|loc| {
+                            let store = self.store(*loc).expect("视图已按 store 过滤");
+                            let loc = *loc;
+                            sc.spawn(move || (loc, store.put(object_id, data)))
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                })
+            };
+        let mut done = Vec::new();
+        let mut last = DataError::NoLocation;
+        for (loc, r) in results {
+            match r {
                 Ok(()) => done.push(loc),
                 // 这个位置写不进去。登记留在待删除表里，到期后回收。
                 Err(e) => last = DataError::Storage(e),
