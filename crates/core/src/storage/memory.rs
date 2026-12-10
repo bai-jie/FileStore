@@ -89,6 +89,17 @@ impl Control {
         }
     }
 
+    /// 取消所有尚未用掉的注入故障。
+    pub fn clear_failures(&self) {
+        self.disk.lock().failures.clear();
+    }
+
+    pub fn object_ids(&self) -> Vec<ObjectId> {
+        let mut ids: Vec<_> = self.disk.lock().objects.keys().copied().collect();
+        ids.sort();
+        ids
+    }
+
     pub fn object_count(&self) -> usize {
         self.disk.lock().objects.len()
     }

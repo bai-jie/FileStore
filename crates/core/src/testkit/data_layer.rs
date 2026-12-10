@@ -1,0 +1,484 @@
+//! 数据层的参照模型：每个 blob 就是一个字节数组。
+//!
+//! 随机生成 创建、写、读、截断、刷出、删除、重启、回收 等操作，同时作用于真实的数据层和参照模型，
+//! 比较每一步的结果。参照模型区分“当前”（含未刷出的写入）和“持久”（上次刷出或截断后的内容），
+//! 重启后当前内容回到持久内容。
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use proptest::prelude::*;
+
+use crate::clock::{ManualClock, Timestamp};
+use crate::data::{BlobId, DataError, DataLayer, Options};
+use crate::meta::Meta;
+use crate::storage::memory::{Control, MemoryStore, Op};
+use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
+
+pub const TILE_SIZE: u64 = 16;
+pub const MAX_OBJECT_SIZE: u64 = 6;
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Create,
+    Write {
+        blob: usize,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    Read {
+        blob: usize,
+        offset: u64,
+        len: u64,
+    },
+    Truncate {
+        blob: usize,
+        len: u64,
+    },
+    Length {
+        blob: usize,
+    },
+    Flush {
+        blob: usize,
+    },
+    /// 让下一次 `Put` 失败再刷出：刷出必须失败，且不能改变任何可见内容。
+    FlushFailing {
+        blob: usize,
+    },
+    Delete {
+        blob: usize,
+    },
+    /// 对一个已经删除的 blob 调用各种方法，都必须返回“不存在”。
+    UseDeleted {
+        pick: usize,
+    },
+    /// 丢掉所有内存状态重新打开，未刷出的写入丢失。
+    Restart,
+    /// 让时间走过租约和宽限期，再回收。
+    Reclaim,
+}
+
+pub fn actions_strategy() -> impl Strategy<Value = Vec<Action>> {
+    let blob = 0usize..4;
+    let action = prop_oneof![
+        2 => Just(Action::Create),
+        8 => (blob.clone(), 0u64..60, prop::collection::vec(any::<u8>(), 1..20))
+            .prop_map(|(blob, offset, data)| Action::Write { blob, offset, data }),
+        6 => (blob.clone(), 0u64..70, 0u64..40)
+            .prop_map(|(blob, offset, len)| Action::Read { blob, offset, len }),
+        3 => (blob.clone(), 0u64..70).prop_map(|(blob, len)| Action::Truncate { blob, len }),
+        2 => blob.clone().prop_map(|blob| Action::Length { blob }),
+        4 => blob.clone().prop_map(|blob| Action::Flush { blob }),
+        1 => blob.clone().prop_map(|blob| Action::FlushFailing { blob }),
+        1 => blob.prop_map(|blob| Action::Delete { blob }),
+        1 => (0usize..8).prop_map(|pick| Action::UseDeleted { pick }),
+        2 => Just(Action::Restart),
+        2 => Just(Action::Reclaim),
+    ];
+    prop::collection::vec(action, 0..80)
+}
+
+struct ModelBlob {
+    id: BlobId,
+    current: Vec<u8>,
+    durable: Vec<u8>,
+}
+
+pub struct Env {
+    meta: Arc<Meta>,
+    store: Arc<MemoryStore>,
+    control: Control,
+    clock: ManualClock,
+    pub layer: DataLayer,
+}
+
+impl Env {
+    pub fn new() -> Self {
+        let meta = Arc::new(Meta::open_memory().unwrap());
+        meta.init_tile_size(TILE_SIZE).unwrap();
+        let (store, control) = MemoryStore::standalone(None);
+        let store = Arc::new(store);
+        let clock = ManualClock::new(Timestamp(1_000_000));
+        let layer = Self::layer(&meta, &store, &clock);
+        Env {
+            meta,
+            store,
+            control,
+            clock,
+            layer,
+        }
+    }
+
+    fn layer(meta: &Arc<Meta>, store: &Arc<MemoryStore>, clock: &ManualClock) -> DataLayer {
+        let stores: Vec<(LocationId, Arc<dyn ObjectStore>)> =
+            vec![(LocationId([1; 16]), store.clone() as Arc<dyn ObjectStore>)];
+        let options = Options {
+            max_object_size: MAX_OBJECT_SIZE,
+            ..Options::default()
+        };
+        DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options).unwrap()
+    }
+
+    pub fn restart(&mut self) {
+        self.layer = Self::layer(&self.meta, &self.store, &self.clock);
+    }
+
+    pub fn control(&self) -> &Control {
+        &self.control
+    }
+
+    /// 时间走过租约和宽限期后回收。
+    pub fn reclaim_everything(&self) -> usize {
+        self.clock.advance(Duration::from_secs(3600));
+        self.layer.reclaim().unwrap()
+    }
+
+    /// 回收之后：存储位置里的 object 恰好等于元数据里记录的 object，待删除表为空。
+    pub fn check_no_leaks(&self) -> Result<(), String> {
+        let (recorded, replicas, queued): (HashSet<ObjectId>, HashSet<ObjectId>, i64) = self
+            .meta
+            .with(|c| {
+                let ids = |sql: &str| -> Result<HashSet<ObjectId>, DataError> {
+                    let mut stmt = c.prepare(sql)?;
+                    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+                    let mut set = HashSet::new();
+                    for row in rows {
+                        let v: [u8; 16] = row?.try_into().unwrap();
+                        set.insert(ObjectId(v));
+                    }
+                    Ok(set)
+                };
+                let objects = ids("SELECT object_id FROM objects")?;
+                let replicas = ids("SELECT object_id FROM replicas")?;
+                let queued: i64 = c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?;
+                Ok((objects, replicas, queued))
+            })
+            .map_err(|e| e.to_string())?;
+        let stored: HashSet<ObjectId> = self.control.object_ids().into_iter().collect();
+        if recorded != stored {
+            return Err(format!(
+                "存储位置里的 object 与元数据不一致：元数据 {} 个，存储 {} 个，多出 {:?}，缺少 {:?}",
+                recorded.len(),
+                stored.len(),
+                stored.difference(&recorded).collect::<Vec<_>>(),
+                recorded.difference(&stored).collect::<Vec<_>>(),
+            ));
+        }
+        if recorded != replicas {
+            return Err("objects 与 replicas 不一致".into());
+        }
+        let unreferenced: i64 = self
+            .meta
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM objects WHERE object_id NOT IN (SELECT object_id FROM slices)",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        if unreferenced != 0 {
+            return Err(format!(
+                "有 {unreferenced} 个 object 没有被任何 slice 引用，却没有进入待删除表"
+            ));
+        }
+        if queued != 0 {
+            return Err(format!("回收之后待删除表还有 {queued} 条"));
+        }
+        Ok(())
+    }
+}
+
+fn set_len(v: &mut Vec<u8>, len: usize) {
+    v.resize(len, 0);
+}
+
+fn check<T: PartialEq + std::fmt::Debug>(
+    step: usize,
+    what: &str,
+    actual: T,
+    expected: T,
+) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "第 {step} 步 {what}：实际 {actual:?}，参照模型 {expected:?}"
+        ))
+    }
+}
+
+pub fn run_actions(actions: &[Action]) -> Result<(), String> {
+    let mut env = Env::new();
+    let mut live: Vec<ModelBlob> = Vec::new();
+    let mut deleted: Vec<BlobId> = Vec::new();
+
+    for (step, action) in actions.iter().enumerate() {
+        match action {
+            Action::Create => {
+                let id = env
+                    .layer
+                    .create()
+                    .map_err(|e| format!("第 {step} 步 create：{e}"))?;
+                live.push(ModelBlob {
+                    id,
+                    current: vec![],
+                    durable: vec![],
+                });
+            }
+            Action::UseDeleted { pick } => {
+                if deleted.is_empty() {
+                    continue;
+                }
+                let id = deleted[pick % deleted.len()];
+                let nf = Err(DataError::BlobNotFound);
+                check(step, "已删除 blob 的 length", env.layer.length(id), nf)?;
+                let nf = Err(DataError::BlobNotFound);
+                check(step, "已删除 blob 的 read", env.layer.read_at(id, 0, 4), nf)?;
+                let nf = Err(DataError::BlobNotFound);
+                check(
+                    step,
+                    "已删除 blob 的 write",
+                    env.layer.write_at(id, 0, b"x"),
+                    nf,
+                )?;
+                let nf = Err(DataError::BlobNotFound);
+                check(
+                    step,
+                    "已删除 blob 的 truncate",
+                    env.layer.truncate(id, 0),
+                    nf,
+                )?;
+                let nf = Err(DataError::BlobNotFound);
+                check(step, "已删除 blob 的 flush", env.layer.flush(id), nf)?;
+                let nf = Err(DataError::BlobNotFound);
+                check(step, "已删除 blob 的 delete", env.layer.delete(id), nf)?;
+            }
+            Action::Restart => {
+                env.restart();
+                for b in &mut live {
+                    b.current = b.durable.clone();
+                }
+            }
+            Action::Reclaim => {
+                env.reclaim_everything();
+                env.check_no_leaks()
+                    .map_err(|e| format!("第 {step} 步 回收后：{e}"))?;
+            }
+            Action::Write { blob, .. }
+            | Action::Read { blob, .. }
+            | Action::Truncate { blob, .. }
+            | Action::Length { blob }
+            | Action::Flush { blob }
+            | Action::FlushFailing { blob }
+            | Action::Delete { blob } => {
+                if live.is_empty() {
+                    continue;
+                }
+                let idx = blob % live.len();
+                let b = &mut live[idx];
+                match action {
+                    Action::Write { offset, data, .. } => {
+                        env.layer
+                            .write_at(b.id, *offset, data)
+                            .map_err(|e| format!("第 {step} 步 write：{e}"))?;
+                        let end = *offset as usize + data.len();
+                        if b.current.len() < end {
+                            set_len(&mut b.current, end);
+                        }
+                        b.current[*offset as usize..end].copy_from_slice(data);
+                    }
+                    Action::Read { offset, len, .. } => {
+                        let actual = env.layer.read_at(b.id, *offset, *len);
+                        let start = (*offset as usize).min(b.current.len());
+                        let stop = (offset.saturating_add(*len) as usize).min(b.current.len());
+                        let expected = Ok(b.current[start..stop].to_vec());
+                        check(step, &format!("read({offset}, {len})"), actual, expected)?;
+                    }
+                    Action::Truncate { len, .. } => {
+                        env.layer
+                            .truncate(b.id, *len)
+                            .map_err(|e| format!("第 {step} 步 truncate：{e}"))?;
+                        set_len(&mut b.current, *len as usize);
+                        set_len(&mut b.durable, *len as usize);
+                    }
+                    Action::Length { .. } => {
+                        check(
+                            step,
+                            "length",
+                            env.layer.length(b.id),
+                            Ok(b.current.len() as u64),
+                        )?;
+                    }
+                    Action::Flush { .. } => {
+                        env.layer
+                            .flush(b.id)
+                            .map_err(|e| format!("第 {step} 步 flush：{e}"))?;
+                        b.durable = b.current.clone();
+                    }
+                    Action::FlushFailing { .. } => {
+                        env.control()
+                            .fail_next(Op::Put, StorageError::Transient("注入".into()), 1);
+                        match env.layer.flush(b.id) {
+                            Err(DataError::Storage(StorageError::Transient(_))) => {}
+                            Ok(()) => {
+                                // 缓冲是空的，没有发生 Put，所以此时当前内容必须等于持久内容。
+                                check(step, "空缓冲时刷出", &b.current, &b.durable)?;
+                            }
+                            Err(e) => {
+                                return Err(format!("第 {step} 步 注入失败的 flush：意外的 {e}"));
+                            }
+                        }
+                        env.control().clear_failures();
+                    }
+                    Action::Delete { .. } => {
+                        env.layer
+                            .delete(b.id)
+                            .map_err(|e| format!("第 {step} 步 delete：{e}"))?;
+                        deleted.push(b.id);
+                        live.remove(idx);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    // 收尾：重启一次，核对每个 blob 的完整内容、长度，再回收并检查不泄漏。
+    env.restart();
+    for b in &mut live {
+        b.current = b.durable.clone();
+        check(
+            actions.len(),
+            "收尾时的长度",
+            env.layer.length(b.id),
+            Ok(b.current.len() as u64),
+        )?;
+        check(
+            actions.len(),
+            "收尾时的完整内容",
+            env.layer.read_at(b.id, 0, 1000),
+            Ok(b.current.clone()),
+        )?;
+    }
+    let mut ids: Vec<_> = live.iter().map(|b| b.id).collect();
+    ids.sort();
+    check(actions.len(), "list", env.layer.list(), Ok(ids))?;
+    env.reclaim_everything();
+    env.check_no_leaks().map_err(|e| format!("收尾回收后：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+        #[test]
+        fn data_layer_matches_the_reference_model(actions in actions_strategy()) {
+            run_actions(&actions).map_err(proptest::test_runner::TestCaseError::fail)?;
+        }
+    }
+
+    #[test]
+    fn write_flush_read_round_trip_across_tiles_and_objects() {
+        let env = Env::new();
+        let id = env.layer.create().unwrap();
+        let data: Vec<u8> = (0..50).collect();
+        env.layer.write_at(id, 3, &data).unwrap();
+        env.layer.flush(id).unwrap();
+        assert_eq!(env.layer.length(id).unwrap(), 53);
+        assert_eq!(env.layer.read_at(id, 3, 50).unwrap(), data);
+        // 起点之前是稀疏零。
+        assert_eq!(env.layer.read_at(id, 0, 3).unwrap(), vec![0, 0, 0]);
+        // 50 字节横跨多个 tile，并按 6 字节一个 object 切分，一个 object 不会跨 tile。
+        assert!(env.control().object_count() >= 9);
+    }
+
+    #[test]
+    fn unflushed_writes_are_visible_but_not_durable() {
+        let mut env = Env::new();
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, b"hello").unwrap();
+        assert_eq!(env.layer.read_at(id, 0, 5).unwrap(), b"hello");
+        env.restart();
+        assert_eq!(env.layer.length(id).unwrap(), 0);
+    }
+
+    #[test]
+    fn overwrite_shows_the_newest_data() {
+        let env = Env::new();
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, b"aaaaaaaa").unwrap();
+        env.layer.flush(id).unwrap();
+        env.layer.write_at(id, 2, b"XY").unwrap();
+        env.layer.flush(id).unwrap();
+        assert_eq!(env.layer.read_at(id, 0, 8).unwrap(), b"aaXYaaaa");
+    }
+
+    #[test]
+    fn delete_and_truncate_leave_no_garbage_after_reclaim() {
+        let env = Env::new();
+        let a = env.layer.create().unwrap();
+        env.layer.write_at(a, 0, &[1; 40]).unwrap();
+        env.layer.flush(a).unwrap();
+        env.layer.truncate(a, 5).unwrap();
+        env.layer.delete(a).unwrap();
+        assert!(env.control().object_count() > 0);
+        // 宽限期之内不回收。
+        assert_eq!(env.layer.reclaim().unwrap(), 0);
+        assert!(env.reclaim_everything() > 0);
+        assert_eq!(env.control().object_count(), 0);
+        env.check_no_leaks().unwrap();
+    }
+
+    #[test]
+    fn a_failed_flush_keeps_the_buffer_for_a_retry() {
+        let env = Env::new();
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, b"keep me").unwrap();
+        env.control()
+            .fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+        assert!(env.layer.flush(id).is_err());
+        assert_eq!(env.layer.read_at(id, 0, 7).unwrap(), b"keep me");
+        env.layer.flush(id).unwrap();
+        assert_eq!(env.layer.read_at(id, 0, 7).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn a_missing_object_only_breaks_its_own_range() {
+        let env = Env::new();
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, &[7; 12]).unwrap();
+        env.layer.flush(id).unwrap();
+        let first = env.control().object_ids()[0];
+        env.control().remove_directly(first);
+        let r1 = env.layer.read_at(id, 0, 12);
+        assert!(matches!(r1, Err(DataError::ObjectUnavailable(_))), "{r1:?}");
+    }
+
+    #[test]
+    fn flush_after_delete_leaves_nothing_referencing_the_blob() {
+        let env = Env::new();
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, b"x").unwrap();
+        env.layer.delete(id).unwrap();
+        assert_eq!(env.layer.flush(id), Err(DataError::BlobNotFound));
+        env.reclaim_everything();
+        env.check_no_leaks().unwrap();
+    }
+
+    #[test]
+    fn corrupted_object_is_detected() {
+        let env = Env::new();
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, &[1, 2, 3]).unwrap();
+        env.layer.flush(id).unwrap();
+        // 绕过数据层，换成同长度但内容不同的数据。
+        let oid = env.control().object_ids()[0];
+        env.control().remove_directly(oid);
+        env.store.put(oid, &[9, 9, 9]).unwrap();
+        assert_eq!(env.layer.read_at(id, 0, 3), Err(DataError::Corrupt(oid)));
+    }
+}

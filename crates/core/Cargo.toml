@@ -5,6 +5,9 @@ version.workspace = true
 publish.workspace = true
 
 [dependencies]
+crc32fast = "1.5.6"
+getrandom = "0.4.4"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [dev-dependencies]
 proptest = "1.12.0"

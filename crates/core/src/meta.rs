@@ -1,0 +1,127 @@
+//! 元数据库（SQLite）。访问集中在这里和数据层的少数几处。
+//!
+//! 单进程写入：所有语句通过同一个连接串行执行。
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::data::DataError;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS params(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blobs(
+    blob_id BLOB PRIMARY KEY,
+    length INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    delete_started_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS slices(
+    blob_id BLOB NOT NULL,
+    tile_idx INTEGER NOT NULL,
+    blob_offset INTEGER NOT NULL,
+    length INTEGER NOT NULL,
+    object_id BLOB NOT NULL,
+    object_offset INTEGER NOT NULL,
+    seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS slices_by_tile ON slices(blob_id, tile_idx, seq);
+CREATE INDEX IF NOT EXISTS slices_by_object ON slices(object_id);
+CREATE TABLE IF NOT EXISTS tile_state(
+    blob_id BLOB NOT NULL,
+    tile_idx INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    last_write INTEGER NOT NULL,
+    PRIMARY KEY(blob_id, tile_idx)
+);
+CREATE TABLE IF NOT EXISTS objects(
+    object_id BLOB PRIMARY KEY,
+    size INTEGER NOT NULL,
+    stored_size INTEGER NOT NULL,
+    checksum INTEGER NOT NULL,
+    codec TEXT NOT NULL,
+    key_id TEXT,
+    live_bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replicas(
+    object_id BLOB NOT NULL,
+    location_id BLOB NOT NULL,
+    expire_at INTEGER,
+    PRIMARY KEY(object_id, location_id)
+);
+CREATE TABLE IF NOT EXISTS gc_queue(
+    object_id BLOB NOT NULL,
+    location_id BLOB NOT NULL,
+    due_at INTEGER NOT NULL,
+    claimed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(object_id, location_id)
+);
+";
+
+pub struct Meta {
+    conn: Mutex<Connection>,
+}
+
+impl Meta {
+    pub fn open_memory() -> Result<Self, DataError> {
+        Self::setup(Connection::open_in_memory()?)
+    }
+
+    pub fn open(path: &Path) -> Result<Self, DataError> {
+        Self::setup(Connection::open(path)?)
+    }
+
+    fn setup(conn: Connection) -> Result<Self, DataError> {
+        // 内存数据库不支持 WAL，这条对它是空操作。
+        let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        conn.execute_batch("PRAGMA synchronous=FULL;")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// 在连接上执行一段操作。需要事务的由调用方自己开。
+    pub fn with<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, DataError>,
+    ) -> Result<T, DataError> {
+        let mut conn: MutexGuard<'_, Connection> = self.conn.lock().unwrap();
+        f(&mut conn)
+    }
+
+    /// 写入创建文件系统时定下、之后不可改的参数。已经写过则返回错误。
+    pub fn init_tile_size(&self, tile_size: u64) -> Result<(), DataError> {
+        self.with(|c| {
+            let n = c.execute(
+                "INSERT OR IGNORE INTO params(key, value) VALUES('tile_size', ?1)",
+                params![tile_size.to_string()],
+            )?;
+            if n == 0 {
+                return Err(DataError::Meta("参数已经初始化".into()));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn tile_size(&self) -> Result<Option<u64>, DataError> {
+        self.with(|c| {
+            let v: Option<String> = c
+                .query_row("SELECT value FROM params WHERE key='tile_size'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            match v {
+                None => Ok(None),
+                Some(s) => s
+                    .parse()
+                    .map(Some)
+                    .map_err(|_| DataError::Meta(format!("tile_size 不是整数：{s}"))),
+            }
+        })
+    }
+}

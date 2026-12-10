@@ -1,0 +1,695 @@
+//! 数据层：保存和维护 blob。
+//!
+//! 当前是最小版本：写缓冲、`Flush` 切分成 object 写入存储位置并在一个事务里切换元数据、
+//! 读时解析 slice 遮蔽、截断、删除，以及最小的回收。没有整理、副本调和、缓存，
+//! 写入固定选第一个可用的存储位置。
+
+mod error;
+mod extents;
+mod resolve;
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::{OptionalExtension, Transaction, params};
+
+use crate::clock::Clock;
+use crate::meta::Meta;
+use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
+
+pub use error::DataError;
+use extents::Extents;
+use resolve::{SliceSpan, resolve};
+
+/// blob 的 id：128 位随机数，由 [`DataLayer::create`] 生成。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlobId(pub [u8; 16]);
+
+impl fmt::Display for BlobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in &self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for BlobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BlobId({self})")
+    }
+}
+
+/// 数据层的运行参数。创建文件系统时定死的 `tile_size` 不在这里，它存在元数据库里。
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// 写入时 object 的大小上限。
+    pub max_object_size: u64,
+    /// 待删除表里的登记，从登记起多久后才允许被回收（写入的租约）。
+    pub lease: Duration,
+    /// 不再被引用的 object，多久后才物理删除（给正在读的人留的宽限期）。
+    pub gc_grace: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        // 初值，未实测。
+        Self {
+            max_object_size: 8 * 1024 * 1024,
+            lease: Duration::from_secs(10 * 60),
+            gc_grace: Duration::from_secs(5 * 60),
+        }
+    }
+}
+
+struct BlobState {
+    /// 包含尚未刷出的写入的长度。
+    length: u64,
+    buffer: Extents,
+    /// 已被 `delete` 删除。持有旧句柄、刚拿到锁的调用据此返回“不存在”。
+    deleted: bool,
+}
+
+pub struct DataLayer {
+    meta: Arc<Meta>,
+    stores: Vec<(LocationId, Arc<dyn ObjectStore>)>,
+    clock: Arc<dyn Clock>,
+    tile_size: u64,
+    options: Options,
+    blobs: Mutex<HashMap<BlobId, Arc<Mutex<BlobState>>>>,
+}
+
+fn random16() -> [u8; 16] {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("系统随机数不可用");
+    b
+}
+
+fn ts(t: crate::clock::Timestamp) -> i64 {
+    t.0 as i64
+}
+
+impl DataLayer {
+    /// `meta` 里必须已经写入 `tile_size`。`stores` 是可用的存储位置，写入按顺序选第一个可写的。
+    pub fn new(
+        meta: Arc<Meta>,
+        stores: Vec<(LocationId, Arc<dyn ObjectStore>)>,
+        clock: Arc<dyn Clock>,
+        options: Options,
+    ) -> Result<Self, DataError> {
+        let tile_size = meta
+            .tile_size()?
+            .ok_or_else(|| DataError::Meta("元数据库还没有初始化 tile_size".into()))?;
+        if tile_size == 0 || options.max_object_size == 0 {
+            return Err(DataError::Meta(
+                "tile_size 和 max_object_size 必须大于零".into(),
+            ));
+        }
+        Ok(Self {
+            meta,
+            stores,
+            clock,
+            tile_size,
+            options,
+            blobs: Mutex::default(),
+        })
+    }
+
+    pub fn tile_size(&self) -> u64 {
+        self.tile_size
+    }
+
+    // ---- blob 的生命周期 ----
+
+    pub fn create(&self) -> Result<BlobId, DataError> {
+        let id = BlobId(random16());
+        let now = ts(self.clock.now());
+        self.meta.with(|c| {
+            c.execute(
+                "INSERT INTO blobs(blob_id, length, created_at) VALUES(?1, 0, ?2)",
+                params![id.0.as_slice(), now],
+            )?;
+            Ok(())
+        })?;
+        Ok(id)
+    }
+
+    pub fn list(&self) -> Result<Vec<BlobId>, DataError> {
+        self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT blob_id FROM blobs WHERE delete_started_at IS NULL ORDER BY blob_id",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(BlobId(to16(row?)?));
+            }
+            Ok(out)
+        })
+    }
+
+    /// 删除 blob。之后对它的所有调用返回“不存在”；重复删除返回“不存在”。
+    pub fn delete(&self, id: BlobId) -> Result<(), DataError> {
+        let state = self.state(id)?;
+        let mut st = state.lock().unwrap();
+        if st.deleted {
+            return Err(DataError::BlobNotFound);
+        }
+        let now = self.clock.now();
+        let grace = self.options.gc_grace;
+        self.meta.with(|c| {
+            let tx = c.transaction()?;
+            require_blob(&tx, id)?;
+            let candidates = object_ids(&tx, id)?;
+            tx.execute(
+                "DELETE FROM slices WHERE blob_id=?1",
+                params![id.0.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM tile_state WHERE blob_id=?1",
+                params![id.0.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM blobs WHERE blob_id=?1",
+                params![id.0.as_slice()],
+            )?;
+            release_unreferenced(&tx, &candidates, ts(now.plus(grace)))?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        st.deleted = true;
+        st.buffer.clear();
+        self.blobs.lock().unwrap().remove(&id);
+        Ok(())
+    }
+
+    // ---- 读写 ----
+
+    pub fn length(&self, id: BlobId) -> Result<u64, DataError> {
+        let state = self.state(id)?;
+        let st = state.lock().unwrap();
+        if st.deleted {
+            return Err(DataError::BlobNotFound);
+        }
+        Ok(st.length)
+    }
+
+    pub fn write_at(&self, id: BlobId, offset: u64, data: &[u8]) -> Result<(), DataError> {
+        let state = self.state(id)?;
+        let mut st = state.lock().unwrap();
+        if st.deleted {
+            return Err(DataError::BlobNotFound);
+        }
+        st.buffer.write(offset, data);
+        st.length = st.length.max(offset + data.len() as u64);
+        Ok(())
+    }
+
+    /// 读 `[offset, offset+len)`，超出 blob 长度的部分不返回；起点不小于长度时返回空。
+    pub fn read_at(&self, id: BlobId, offset: u64, len: u64) -> Result<Vec<u8>, DataError> {
+        let state = self.state(id)?;
+        let st = state.lock().unwrap();
+        if st.deleted {
+            return Err(DataError::BlobNotFound);
+        }
+        if offset >= st.length || len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = st.length.min(offset.saturating_add(len));
+        let mut out = vec![0u8; (end - offset) as usize];
+
+        let slices = self.load_slices(id, offset, end)?;
+        let spans: Vec<SliceSpan> = slices
+            .iter()
+            .map(|s| SliceSpan {
+                blob_offset: s.blob_offset,
+                length: s.length,
+                object_offset: s.object_offset,
+                seq: s.seq,
+            })
+            .collect();
+        let mut fetched: HashMap<ObjectId, Vec<u8>> = HashMap::new();
+        for seg in resolve(&spans, offset, end) {
+            let s = &slices[seg.slice];
+            let data = match fetched.entry(s.object_id) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(self.fetch_object(s)?),
+            };
+            let from = seg.object_offset as usize;
+            let to = from + seg.len as usize;
+            let dst = (seg.start - offset) as usize;
+            out[dst..dst + seg.len as usize].copy_from_slice(&data[from..to]);
+        }
+        st.buffer.overlay(offset, &mut out);
+        Ok(out)
+    }
+
+    /// 缩小：丢弃超出的数据；扩大：只增加长度，新增部分读为零。
+    pub fn truncate(&self, id: BlobId, new_len: u64) -> Result<(), DataError> {
+        let state = self.state(id)?;
+        let mut st = state.lock().unwrap();
+        if st.deleted {
+            return Err(DataError::BlobNotFound);
+        }
+        let now = self.clock.now();
+        let grace = self.options.gc_grace;
+        let tile_size = self.tile_size;
+        self.meta.with(|c| {
+            let tx = c.transaction()?;
+            require_blob(&tx, id)?;
+            let cut: Vec<(i64, ObjectId, u64, u64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT rowid, object_id, blob_offset, length FROM slices
+                     WHERE blob_id=?1 AND blob_offset + length > ?2",
+                )?;
+                let rows = stmt.query_map(params![id.0.as_slice(), new_len as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?;
+                let mut v = Vec::new();
+                for row in rows {
+                    let (rowid, oid, off, len) = row?;
+                    v.push((rowid, ObjectId(to16(oid)?), off as u64, len as u64));
+                }
+                v
+            };
+            let mut candidates = Vec::new();
+            for (rowid, oid, off, len) in cut {
+                let removed = if off >= new_len {
+                    tx.execute("DELETE FROM slices WHERE rowid=?1", params![rowid])?;
+                    len
+                } else {
+                    let kept = new_len - off;
+                    tx.execute(
+                        "UPDATE slices SET length=?1 WHERE rowid=?2",
+                        params![kept as i64, rowid],
+                    )?;
+                    len - kept
+                };
+                tx.execute(
+                    "UPDATE objects SET live_bytes = live_bytes - ?1 WHERE object_id=?2",
+                    params![removed as i64, oid.0.as_slice()],
+                )?;
+                bump_tile(&tx, id, off / tile_size, ts(now))?;
+                candidates.push(oid);
+            }
+            tx.execute(
+                "UPDATE blobs SET length=?1 WHERE blob_id=?2",
+                params![new_len as i64, id.0.as_slice()],
+            )?;
+            release_unreferenced(&tx, &candidates, ts(now.plus(grace)))?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        st.buffer.truncate(new_len);
+        st.length = new_len;
+        Ok(())
+    }
+
+    /// 把缓冲里的写入落到存储位置，并在一个事务里切换元数据。
+    /// 失败时缓冲保留，可以重试；已经写入存储位置的 object 由待删除表里的登记兜底回收。
+    pub fn flush(&self, id: BlobId) -> Result<(), DataError> {
+        let state = self.state(id)?;
+        let mut st = state.lock().unwrap();
+        if st.deleted {
+            return Err(DataError::BlobNotFound);
+        }
+        if st.buffer.is_empty() {
+            return Ok(());
+        }
+        let mut uploaded = Vec::new();
+        for (start, data) in st.buffer.iter() {
+            for (chunk_start, chunk) in self.split(start, data) {
+                uploaded.push(self.upload(chunk_start, chunk)?);
+            }
+        }
+        let now = self.clock.now();
+        let length = st.length;
+        let tile_size = self.tile_size;
+        self.meta.with(|c| {
+            let tx = c.transaction()?;
+            require_blob(&tx, id)?;
+            for u in &uploaded {
+                let n = tx.execute(
+                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
+                    params![u.object_id.0.as_slice(), u.location.0.as_slice()],
+                )?;
+                if n == 0 {
+                    return Err(DataError::RegistrationLost);
+                }
+                let size = u.len as i64;
+                tx.execute(
+                    "INSERT INTO objects(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
+                     VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
+                    params![u.object_id.0.as_slice(), size, u.checksum],
+                )?;
+                tx.execute(
+                    "INSERT INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, NULL)",
+                    params![u.object_id.0.as_slice(), u.location.0.as_slice()],
+                )?;
+                let tile = u.blob_offset / tile_size;
+                let seq: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM slices WHERE blob_id=?1 AND tile_idx=?2",
+                    params![id.0.as_slice(), tile as i64],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO slices(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                    params![
+                        id.0.as_slice(),
+                        tile as i64,
+                        u.blob_offset as i64,
+                        size,
+                        u.object_id.0.as_slice(),
+                        seq
+                    ],
+                )?;
+                bump_tile(&tx, id, tile, ts(now))?;
+            }
+            tx.execute(
+                "UPDATE blobs SET length=?1 WHERE blob_id=?2",
+                params![length as i64, id.0.as_slice()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        st.buffer.clear();
+        Ok(())
+    }
+
+    // ---- 回收 ----
+
+    /// 物理删除待删除表里已到期的 object，返回删除的个数。
+    /// 先认领再删除；删除失败则保留已认领的记录，下次继续。
+    pub fn reclaim(&self) -> Result<usize, DataError> {
+        let now = ts(self.clock.now());
+        let due: Vec<(ObjectId, LocationId)> = self.meta.with(|c| {
+            let mut stmt =
+                c.prepare("SELECT object_id, location_id FROM gc_queue WHERE due_at <= ?1")?;
+            let rows = stmt.query_map(params![now], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (o, l) = row?;
+                v.push((ObjectId(to16(o)?), LocationId(to16(l)?)));
+            }
+            Ok(v)
+        })?;
+        let mut removed = 0;
+        for (oid, loc) in due {
+            let Some(store) = self.store(loc) else {
+                continue;
+            };
+            self.meta.with(|c| {
+                c.execute(
+                    "UPDATE gc_queue SET claimed=1 WHERE object_id=?1 AND location_id=?2",
+                    params![oid.0.as_slice(), loc.0.as_slice()],
+                )?;
+                Ok(())
+            })?;
+            match store.delete(oid) {
+                Ok(()) | Err(StorageError::NotFound) => {}
+                Err(_) => continue,
+            }
+            self.meta.with(|c| {
+                c.execute(
+                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2",
+                    params![oid.0.as_slice(), loc.0.as_slice()],
+                )?;
+                Ok(())
+            })?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
+    // ---- 内部 ----
+
+    fn store(&self, loc: LocationId) -> Option<&Arc<dyn ObjectStore>> {
+        self.stores
+            .iter()
+            .find(|(id, _)| *id == loc)
+            .map(|(_, s)| s)
+    }
+
+    /// 取得 blob 的内存状态，没有则从元数据库加载。
+    fn state(&self, id: BlobId) -> Result<Arc<Mutex<BlobState>>, DataError> {
+        let mut map = self.blobs.lock().unwrap();
+        if let Some(s) = map.get(&id) {
+            return Ok(s.clone());
+        }
+        let length: Option<i64> = self.meta.with(|c| {
+            Ok(c.query_row(
+                "SELECT length FROM blobs WHERE blob_id=?1 AND delete_started_at IS NULL",
+                params![id.0.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })?;
+        let length = length.ok_or(DataError::BlobNotFound)? as u64;
+        let s = Arc::new(Mutex::new(BlobState {
+            length,
+            buffer: Extents::default(),
+            deleted: false,
+        }));
+        map.insert(id, s.clone());
+        Ok(s)
+    }
+
+    /// 按 tile 边界和 `max_object_size` 切分一段连续的写入。
+    fn split<'a>(&self, start: u64, data: &'a [u8]) -> Vec<(u64, &'a [u8])> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let abs = start + pos as u64;
+            let to_tile_end = self.tile_size - abs % self.tile_size;
+            let n = to_tile_end
+                .min(self.options.max_object_size)
+                .min((data.len() - pos) as u64);
+            out.push((abs, &data[pos..pos + n as usize]));
+            pos += n as usize;
+        }
+        out
+    }
+
+    /// 生成 object id、先登记、再写入第一个能写入的存储位置。
+    fn upload(&self, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
+        if self.stores.is_empty() {
+            return Err(DataError::NoLocation);
+        }
+        let mut last = DataError::NoLocation;
+        for (loc, store) in &self.stores {
+            for _ in 0..3 {
+                let object_id = ObjectId(random16());
+                let due = ts(self.clock.now().plus(self.options.lease));
+                self.meta.with(|c| {
+                    c.execute(
+                        "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
+                        params![object_id.0.as_slice(), loc.0.as_slice(), due],
+                    )?;
+                    Ok(())
+                })?;
+                match store.put(object_id, data) {
+                    Ok(()) => {
+                        return Ok(Uploaded {
+                            blob_offset,
+                            len: data.len() as u64,
+                            object_id,
+                            location: *loc,
+                            checksum: crc32fast::hash(data),
+                        });
+                    }
+                    // 极小概率撞 id：换一个新的重试。
+                    Err(StorageError::AlreadyExists) => {
+                        last = DataError::Storage(StorageError::AlreadyExists);
+                    }
+                    // 这个位置写不进去，换下一个位置。登记留在待删除表里，到期后回收。
+                    Err(e) => {
+                        last = DataError::Storage(e);
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn load_slices(&self, id: BlobId, start: u64, end: u64) -> Result<Vec<SliceRow>, DataError> {
+        let first_tile = start / self.tile_size;
+        let last_tile = (end - 1) / self.tile_size;
+        self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size
+                 FROM slices s JOIN objects o ON o.object_id = s.object_id
+                 WHERE s.blob_id=?1 AND s.tile_idx BETWEEN ?2 AND ?3
+                   AND s.blob_offset < ?5 AND s.blob_offset + s.length > ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    id.0.as_slice(),
+                    first_tile as i64,
+                    last_tile as i64,
+                    start as i64,
+                    end as i64
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, u32>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ))
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (bo, len, oo, seq, oid, checksum, stored) = row?;
+                out.push(SliceRow {
+                    blob_offset: bo as u64,
+                    length: len as u64,
+                    object_offset: oo as u64,
+                    seq: seq as u64,
+                    object_id: ObjectId(to16(oid)?),
+                    checksum,
+                    stored_size: stored as u64,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// 从某个副本取整个 object 并校验。
+    fn fetch_object(&self, s: &SliceRow) -> Result<Vec<u8>, DataError> {
+        let locations: Vec<LocationId> = self.meta.with(|c| {
+            let mut stmt = c.prepare("SELECT location_id FROM replicas WHERE object_id=?1")?;
+            let rows = stmt.query_map(params![s.object_id.0.as_slice()], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(LocationId(to16(row?)?));
+            }
+            Ok(v)
+        })?;
+        let mut corrupt = false;
+        for loc in locations {
+            let Some(store) = self.store(loc) else {
+                continue;
+            };
+            match store.get(s.object_id) {
+                Ok(data) => {
+                    if data.len() as u64 == s.stored_size && crc32fast::hash(&data) == s.checksum {
+                        return Ok(data);
+                    }
+                    corrupt = true;
+                }
+                Err(_) => continue,
+            }
+        }
+        if corrupt {
+            Err(DataError::Corrupt(s.object_id))
+        } else {
+            Err(DataError::ObjectUnavailable(s.object_id))
+        }
+    }
+}
+
+struct Uploaded {
+    blob_offset: u64,
+    len: u64,
+    object_id: ObjectId,
+    location: LocationId,
+    checksum: u32,
+}
+
+struct SliceRow {
+    blob_offset: u64,
+    length: u64,
+    object_offset: u64,
+    seq: u64,
+    object_id: ObjectId,
+    checksum: u32,
+    stored_size: u64,
+}
+
+fn to16(v: Vec<u8>) -> Result<[u8; 16], DataError> {
+    v.try_into()
+        .map_err(|_| DataError::Meta("id 长度不是 16 字节".into()))
+}
+
+fn require_blob(tx: &Transaction<'_>, id: BlobId) -> Result<(), DataError> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM blobs WHERE blob_id=?1 AND delete_started_at IS NULL",
+            params![id.0.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    found.map(|_| ()).ok_or(DataError::BlobNotFound)
+}
+
+fn object_ids(tx: &Transaction<'_>, id: BlobId) -> Result<Vec<ObjectId>, DataError> {
+    let mut stmt = tx.prepare("SELECT DISTINCT object_id FROM slices WHERE blob_id=?1")?;
+    let rows = stmt.query_map(params![id.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut v = Vec::new();
+    for row in rows {
+        v.push(ObjectId(to16(row?)?));
+    }
+    Ok(v)
+}
+
+/// 记录该 tile 被改动：版本加一，更新最后写入时间。
+fn bump_tile(tx: &Transaction<'_>, id: BlobId, tile: u64, now: i64) -> Result<(), DataError> {
+    tx.execute(
+        "INSERT INTO tile_state(blob_id, tile_idx, version, last_write) VALUES(?1, ?2, 1, ?3)
+         ON CONFLICT(blob_id, tile_idx) DO UPDATE SET version = version + 1, last_write = ?3",
+        params![id.0.as_slice(), tile as i64, now],
+    )?;
+    Ok(())
+}
+
+/// 对不再被任何 slice 引用的 object：把它的副本登记到待删除表，并删除 object 和副本记录。
+fn release_unreferenced(
+    tx: &Transaction<'_>,
+    candidates: &[ObjectId],
+    due_at: i64,
+) -> Result<(), DataError> {
+    for oid in candidates {
+        let referenced: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM slices WHERE object_id=?1 LIMIT 1",
+                params![oid.0.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if referenced.is_some() {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed)
+             SELECT object_id, location_id, ?2, 0 FROM replicas WHERE object_id=?1",
+            params![oid.0.as_slice(), due_at],
+        )?;
+        tx.execute(
+            "DELETE FROM replicas WHERE object_id=?1",
+            params![oid.0.as_slice()],
+        )?;
+        tx.execute(
+            "DELETE FROM objects WHERE object_id=?1",
+            params![oid.0.as_slice()],
+        )?;
+    }
+    Ok(())
+}
