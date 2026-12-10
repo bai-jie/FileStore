@@ -24,7 +24,7 @@
 ## 元数据（SQLite）
 
 ```
-blobs(blob_id, length)
+blobs(blob_id, length, created_at)   -- 记录在 Create 时建立；created_at 是 blob 的创建时间，不是文件的创建时间
 slices(blob_id, tile_idx, blob_offset, length, object_id, object_offset, seq)
     索引 (blob_id, tile_idx, seq)、(object_id)
 tile_state(blob_id, tile_idx, version, last_write)   -- 首次写该 tile 时才创建
