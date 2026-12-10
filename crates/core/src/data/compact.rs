@@ -77,7 +77,11 @@ impl DataLayer {
             .map(|(_, l)| l.div_ceil(self.options.max_object_size))
             .sum();
 
-        let triggered = rows.len() >= self.options.compact_slice_threshold
+        // slice 多要整理后能少掉不少才算触发条件（至少阈值的一半）：许多互不相连的
+        // 小段，整理之后还是同样多的段，反复整理只是白白重写。
+        let gain = (rows.len() as u64).saturating_sub(new_count);
+        let triggered = (rows.len() >= self.options.compact_slice_threshold
+            && gain >= (self.options.compact_slice_threshold as u64 / 2).max(1))
             || (total > 0 && garbage as f64 / total as f64 >= self.options.compact_garbage_ratio);
         if !force && !triggered {
             return Ok(CompactOutcome::NotNeeded);

@@ -621,6 +621,27 @@ mod tests {
         assert_eq!(env.layer.read_at(id, 0, 4).unwrap(), vec![5; 4]);
     }
 
+    #[test]
+    fn many_disjoint_small_runs_are_not_recompacted_on_every_flush() {
+        // 许多互不相连的小段，整理之后还是同样多的段：不该每次刷出都整理重写。
+        let env = Env::with_compact_threshold(8);
+        let id = env.layer.create().unwrap();
+        for i in 0..8u64 {
+            env.layer.write_at(id, i * 8, &[1; 2]).unwrap();
+            env.layer.flush(id).unwrap();
+        }
+        let before = env.control.object_ids().len();
+        for _ in 0..5 {
+            env.layer.write_at(id, 0, &[2; 1]).unwrap();
+            env.layer.flush(id).unwrap();
+        }
+        // 每次刷出多一个 object；slice 堆到能少掉一半阈值时才整理一次（重写 8 段），
+        // 而不是每次刷出都重写。
+        let added = env.control.object_ids().len() - before;
+        assert!(added <= 5 + 8, "新增对象 {added}");
+        assert_eq!(env.layer.read_at(id, 0, 2).unwrap(), vec![2, 1]);
+    }
+
     /// 多个线程各写自己的区间并读回，同时有线程在刷出、整理：每个线程任何时候都必须
     /// 读到自己刚写下的内容，最后所有区间都是各自最后一次写入的值。
     #[test]
