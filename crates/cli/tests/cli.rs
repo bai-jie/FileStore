@@ -206,3 +206,68 @@ fn replicas_follow_the_policy_and_survive_losing_a_disk() {
     let out = ok(&db, &["maintain", "reconcile"], None);
     assert!(out.contains("复制 0"), "{out}");
 }
+
+#[test]
+fn files_and_directories_by_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    ok(
+        &db,
+        &[
+            "location",
+            "add",
+            "d",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+        None,
+    );
+    ok(&db, &["mkdir", "-p", "/docs/2026"], None);
+    let payload: Vec<u8> = (0..5000u32).map(|i| (i % 249) as u8).collect();
+    ok(&db, &["put", "/docs/2026/report.bin"], Some(&payload));
+    let got = run(&db, &["cat", "/docs/2026/report.bin"], None);
+    assert!(got.status.success());
+    assert_eq!(got.stdout, payload);
+    assert!(ok(&db, &["ls", "/docs/2026"], None).contains("report.bin"));
+
+    // 改名、硬链接、符号链接，跨进程保持。
+    ok(
+        &db,
+        &["mv", "/docs/2026/report.bin", "/docs/final.bin"],
+        None,
+    );
+    ok(&db, &["ln", "/docs/final.bin", "/docs/again.bin"], None);
+    ok(&db, &["ln", "-s", "/docs/final.bin", "/docs/sym"], None);
+    let ls = ok(&db, &["ls", "/docs"], None);
+    assert!(ls.contains("sym -> /docs/final.bin"), "{ls}");
+    assert!(
+        ok(&db, &["stat", "/docs/final.bin"], None).contains("  2 "),
+        "两个名字，链接数 2"
+    );
+    ok(
+        &db,
+        &["xattr", "set", "/docs/final.bin", "user.tag", "keep"],
+        None,
+    );
+    assert_eq!(
+        ok(&db, &["xattr", "get", "/docs/final.bin", "user.tag"], None).trim(),
+        "keep"
+    );
+
+    // 删掉一个名字内容仍在；删光后 blob 被回收。
+    ok(&db, &["rm", "/docs/final.bin"], None);
+    assert_eq!(run(&db, &["cat", "/docs/again.bin"], None).stdout, payload);
+    assert!(
+        !run(&db, &["rmdir", "/docs"], None).status.success(),
+        "非空目录不能删"
+    );
+    ok(&db, &["rm", "/docs/again.bin"], None);
+    assert!(ok(&db, &["blob", "list"], None).trim().is_empty());
+    let bad = run(&db, &["cat", "/nope"], None);
+    assert!(!bad.status.success());
+}

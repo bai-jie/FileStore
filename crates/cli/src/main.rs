@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+mod files;
+
 use clap::{Parser, Subcommand};
 use filestore_core::clock::SystemClock;
 use filestore_core::data::{BlobId, DataLayer, Options};
@@ -42,6 +44,9 @@ enum Command {
     /// 维护
     #[command(subcommand)]
     Maintain(MaintainCommand),
+    /// 文件和目录
+    #[command(flatten)]
+    File(files::FileCommand),
 }
 
 #[derive(Subcommand)]
@@ -151,23 +156,26 @@ fn open_meta(db: &Option<PathBuf>, must_exist: bool) -> Result<Arc<Meta>, Failur
 }
 
 fn open_layer(db: &Option<PathBuf>) -> Result<DataLayer, Failure> {
+    open_all(db).map(|(_, l)| l)
+}
+
+fn open_all(db: &Option<PathBuf>) -> Result<(Arc<Meta>, DataLayer), Failure> {
     let meta = open_meta(db, true)?;
     let attached = locations::attach_all(&meta, &builtin_drivers()).map_err(|e| e.to_string())?;
     for (name, reason) in &attached.problems {
         eprintln!("警告：存储位置 {name} 没有接入：{reason}");
     }
     let view = locations::view(&meta, &attached).map_err(|e| e.to_string())?;
-    DataLayer::new(
+    let layer = DataLayer::new(
         meta.clone(),
         attached.stores,
         Arc::new(SystemClock),
         Options::default(),
     )
-    .map(|l| {
-        l.with_policy(Arc::new(StoredPolicy(meta)))
-            .with_locations(Arc::new(FixedView(view)))
-    })
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
+    .with_policy(Arc::new(StoredPolicy(meta.clone())))
+    .with_locations(Arc::new(FixedView(view)));
+    Ok((meta, layer))
 }
 
 /// 这次进程里不会变的位置视图。
@@ -266,6 +274,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Fs(FsCommand::Policy { copies, spread }) => {
             let meta = open_meta(&cli.db, true)?;
             policy_store::set(&meta, copies, spread.as_deref()).map_err(|e| e.to_string())?;
+        }
+        Command::File(cmd) => {
+            let (meta, layer) = open_all(&cli.db)?;
+            let fs = filestore_core::naming::Fs::new(meta, Arc::new(layer), Arc::new(SystemClock))
+                .map_err(|e| e.to_string())?;
+            files::run(&fs, cmd)?;
         }
         Command::Blob(cmd) => {
             let layer = open_layer(&cli.db)?;

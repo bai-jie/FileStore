@@ -4,6 +4,7 @@ pub mod clock;
 pub mod data;
 pub mod locations;
 pub mod meta;
+pub mod naming;
 pub mod placement;
 pub mod policy_store;
 pub mod storage;

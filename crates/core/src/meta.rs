@@ -62,6 +62,33 @@ CREATE TABLE IF NOT EXISTS locations(
     tags TEXT NOT NULL DEFAULT '',
     intent TEXT NOT NULL DEFAULT 'enabled'
 );
+CREATE TABLE IF NOT EXISTS inodes(
+    ino INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind INTEGER NOT NULL,
+    mode INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    gid INTEGER NOT NULL,
+    atime INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    ctime INTEGER NOT NULL,
+    nlink INTEGER NOT NULL,
+    parent INTEGER NOT NULL DEFAULT 0,
+    blob_id BLOB,
+    target TEXT
+);
+CREATE TABLE IF NOT EXISTS dentries(
+    parent INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    ino INTEGER NOT NULL,
+    PRIMARY KEY(parent, name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS dentries_ino ON dentries(ino);
+CREATE TABLE IF NOT EXISTS xattrs(
+    ino INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    value BLOB NOT NULL,
+    PRIMARY KEY(ino, name)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS gc_queue(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,
