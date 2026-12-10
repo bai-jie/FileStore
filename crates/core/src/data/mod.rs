@@ -86,11 +86,24 @@ impl Default for Options {
 pub(crate) type TestHook = Box<dyn Fn(&DataLayer) + Send>;
 
 struct BlobState {
-    /// 包含尚未刷出的写入的长度。
+    /// 包含尚未提交的写入的长度。
     length: u64,
-    buffer: Extents,
+    /// 接收新的写入。
+    dirty: Extents,
+    /// 正在刷出、尚未提交的数据。
+    flushing: Option<Arc<Extents>>,
     /// 已被 `delete` 删除。持有旧句柄、刚拿到锁的调用据此返回“不存在”。
     deleted: bool,
+}
+
+/// 一个 blob 在内存里的全部状态。
+///
+/// 加锁顺序：`gate`，然后 `state`，然后元数据库；不能反过来。
+struct Blob {
+    state: Mutex<BlobState>,
+    /// 串行化同一个 blob 的刷出和截断：后一个要等前一个提交完成。
+    /// 刷出的物理写入在持有 `gate`、不持有 `state` 时进行，所以不会挡住新的写入。
+    gate: Mutex<()>,
 }
 
 pub struct DataLayer {
@@ -99,7 +112,7 @@ pub struct DataLayer {
     clock: Arc<dyn Clock>,
     tile_size: u64,
     options: Options,
-    blobs: Mutex<HashMap<BlobId, Arc<Mutex<BlobState>>>>,
+    blobs: Mutex<HashMap<BlobId, Arc<Blob>>>,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
     #[cfg(test)]
     pub(crate) after_compact_upload: Mutex<Option<TestHook>>,
@@ -171,15 +184,23 @@ impl DataLayer {
     }
 
     /// 删除 blob。之后对它的所有调用返回“不存在”；重复删除返回“不存在”。
+    ///
+    /// 不等进行中的刷出：丢弃缓冲、标记为已删除后立刻返回；进行中的刷出在提交时
+    /// 发现 blob 已不存在而放弃，它写下的 object 由登记到期后回收。
     pub fn delete(&self, id: BlobId) -> Result<(), DataError> {
-        let state = self.state(id)?;
-        let mut st = state.lock().unwrap();
-        if st.deleted {
-            return Err(DataError::BlobNotFound);
+        let blob = self.blob(id)?;
+        {
+            let mut st = blob.state.lock().unwrap();
+            if st.deleted {
+                return Err(DataError::BlobNotFound);
+            }
+            st.deleted = true;
+            st.dirty.clear();
+            st.flushing = None;
         }
         let now = self.clock.now();
         let grace = self.options.gc_grace;
-        self.meta.with(|c| {
+        let result = self.meta.with(|c| {
             let tx = c.transaction()?;
             require_blob(&tx, id)?;
             let candidates = object_ids(&tx, id)?;
@@ -198,18 +219,18 @@ impl DataLayer {
             release_unreferenced(&tx, &candidates, ts(now.plus(grace)))?;
             tx.commit()?;
             Ok(())
-        })?;
-        st.deleted = true;
-        st.buffer.clear();
+        });
+        // 无论成败都丢掉内存状态：成功则 blob 不复存在，失败则下次访问从元数据库重新加载
+        // （没刷出的写入丢失）。
         self.blobs.lock().unwrap().remove(&id);
-        Ok(())
+        result
     }
 
     // ---- 读写 ----
 
     pub fn length(&self, id: BlobId) -> Result<u64, DataError> {
-        let state = self.state(id)?;
-        let st = state.lock().unwrap();
+        let blob = self.blob(id)?;
+        let st = blob.state.lock().unwrap();
         if st.deleted {
             return Err(DataError::BlobNotFound);
         }
@@ -217,39 +238,37 @@ impl DataLayer {
     }
 
     pub fn write_at(&self, id: BlobId, offset: u64, data: &[u8]) -> Result<(), DataError> {
-        let state = self.state(id)?;
-        let mut st = state.lock().unwrap();
+        let blob = self.blob(id)?;
+        let mut st = blob.state.lock().unwrap();
         if st.deleted {
             return Err(DataError::BlobNotFound);
         }
-        st.buffer.write(offset, data);
+        st.dirty.write(offset, data);
         st.length = st.length.max(offset + data.len() as u64);
         Ok(())
     }
 
     /// 读 `[offset, offset+len)`，超出 blob 长度的部分不返回；起点不小于长度时返回空。
+    ///
+    /// 先在锁内取得一个一致的视图（slice 列表和缓冲里相关部分的拷贝），再释放锁去读
+    /// object，所以读不会挡住写，也不会挡住刷出。
     pub fn read_at(&self, id: BlobId, offset: u64, len: u64) -> Result<Vec<u8>, DataError> {
-        let state = self.state(id)?;
-        let st = state.lock().unwrap();
-        if st.deleted {
-            return Err(DataError::BlobNotFound);
-        }
-        if offset >= st.length || len == 0 {
-            return Ok(Vec::new());
-        }
-        let end = st.length.min(offset.saturating_add(len));
+        let blob = self.blob(id)?;
+        let (end, slices, flushing, dirty) = {
+            let st = blob.state.lock().unwrap();
+            if st.deleted {
+                return Err(DataError::BlobNotFound);
+            }
+            if offset >= st.length || len == 0 {
+                return Ok(Vec::new());
+            }
+            let end = st.length.min(offset.saturating_add(len));
+            let slices = self.load_slices(id, offset, end)?;
+            let flushing = st.flushing.as_ref().map(|f| f.clip(offset, end));
+            (end, slices, flushing, st.dirty.clip(offset, end))
+        };
         let mut out = vec![0u8; (end - offset) as usize];
-
-        let slices = self.load_slices(id, offset, end)?;
-        let spans: Vec<SliceSpan> = slices
-            .iter()
-            .map(|s| SliceSpan {
-                blob_offset: s.blob_offset,
-                length: s.length,
-                object_offset: s.object_offset,
-                seq: s.seq,
-            })
-            .collect();
+        let spans: Vec<SliceSpan> = slices.iter().map(SliceRow::span).collect();
         let mut fetched: HashMap<ObjectId, Vec<u8>> = HashMap::new();
         for seg in resolve(&spans, offset, end) {
             let s = &slices[seg.slice];
@@ -262,14 +281,22 @@ impl DataLayer {
             let dst = (seg.start - offset) as usize;
             out[dst..dst + seg.len as usize].copy_from_slice(&data[from..to]);
         }
-        st.buffer.overlay(offset, &mut out);
+        // 刷出中缓冲在下，脏缓冲在上。
+        if let Some(f) = flushing {
+            f.overlay(offset, &mut out);
+        }
+        dirty.overlay(offset, &mut out);
         Ok(out)
     }
 
     /// 缩小：丢弃超出的数据；扩大：只增加长度，新增部分读为零。
+    /// 要等进行中的刷出提交之后才执行。
     pub fn truncate(&self, id: BlobId, new_len: u64) -> Result<(), DataError> {
-        let state = self.state(id)?;
-        let mut st = state.lock().unwrap();
+        let blob = self.blob(id)?;
+        let _gate = blob.gate.lock().unwrap();
+        // 元数据库的修改和内存状态的修改在同一段持锁区间里完成，
+        // 读者取视图时要么看到修改前，要么看到修改后。
+        let mut st = blob.state.lock().unwrap();
         if st.deleted {
             return Err(DataError::BlobNotFound);
         }
@@ -325,32 +352,73 @@ impl DataLayer {
             tx.commit()?;
             Ok(())
         })?;
-        st.buffer.truncate(new_len);
+        st.dirty.truncate(new_len);
         st.length = new_len;
         Ok(())
     }
 
     /// 把缓冲里的写入落到存储位置，并在一个事务里切换元数据。
-    /// 失败时缓冲保留，可以重试；已经写入存储位置的 object 由待删除表里的登记兜底回收。
+    ///
+    /// 同一个 blob 的刷出串行执行。物理写入期间不持有 blob 的状态锁，新的写入进入新的
+    /// 脏缓冲。失败时数据退回脏缓冲（在新写入之下），可以重试；已经写入存储位置的
+    /// object 由待删除表里的登记兜底回收。
     pub fn flush(&self, id: BlobId) -> Result<(), DataError> {
-        let state = self.state(id)?;
-        let mut st = state.lock().unwrap();
-        if st.deleted {
-            return Err(DataError::BlobNotFound);
+        let blob = self.blob(id)?;
+        let _gate = blob.gate.lock().unwrap();
+        let (taken, length) = {
+            let mut st = blob.state.lock().unwrap();
+            if st.deleted {
+                return Err(DataError::BlobNotFound);
+            }
+            if st.dirty.is_empty() {
+                return Ok(());
+            }
+            let taken = Arc::new(std::mem::take(&mut st.dirty));
+            st.flushing = Some(taken.clone());
+            (taken, st.length)
+        };
+        match self.flush_taken(id, &taken, length) {
+            Ok(touched) => {
+                blob.state.lock().unwrap().flushing = None;
+                // 刷出之后 slice 堆积的 tile 马上整理（这是刷出串行位置里的同步整理）；
+                // 整理失败不影响这次刷出，留给之后的维护。
+                for tile in touched {
+                    let _ = self.compact_tile(id, tile, false);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let mut st = blob.state.lock().unwrap();
+                st.flushing = None;
+                if !st.deleted {
+                    // 退回：刷出的数据在下，期间新写的在上。
+                    let mut merged = (*taken).clone();
+                    for (start, data) in st.dirty.iter() {
+                        merged.write(start, data);
+                    }
+                    st.dirty = merged;
+                }
+                Err(e)
+            }
         }
-        if st.buffer.is_empty() {
-            return Ok(());
-        }
+    }
+
+    /// 写出 object 并提交，返回被改动的 tile。
+    fn flush_taken(
+        &self,
+        id: BlobId,
+        taken: &Extents,
+        length: u64,
+    ) -> Result<BTreeSet<u64>, DataError> {
         let mut uploaded = Vec::new();
-        let mut touched = BTreeSet::new();
-        for (start, data) in st.buffer.iter() {
+        for (start, data) in taken.iter() {
             for (chunk_start, chunk) in self.split(start, data) {
                 uploaded.push(self.upload(chunk_start, chunk)?);
             }
         }
         let now = self.clock.now();
-        let length = st.length;
         let tile_size = self.tile_size;
+        let mut touched = BTreeSet::new();
         self.meta.with(|c| {
             let tx = c.transaction()?;
             require_blob(&tx, id)?;
@@ -403,12 +471,7 @@ impl DataLayer {
             tx.commit()?;
             Ok(())
         })?;
-        st.buffer.clear();
-        // 刷出之后 slice 堆积的 tile 马上整理；整理失败不影响这次刷出，留给之后的维护。
-        for tile in touched {
-            let _ = self.compact_tile(id, tile, false);
-        }
-        Ok(())
+        Ok(touched)
     }
 
     // ---- 回收 ----
@@ -468,10 +531,10 @@ impl DataLayer {
     }
 
     /// 取得 blob 的内存状态，没有则从元数据库加载。
-    fn state(&self, id: BlobId) -> Result<Arc<Mutex<BlobState>>, DataError> {
+    fn blob(&self, id: BlobId) -> Result<Arc<Blob>, DataError> {
         let mut map = self.blobs.lock().unwrap();
-        if let Some(s) = map.get(&id) {
-            return Ok(s.clone());
+        if let Some(b) = map.get(&id) {
+            return Ok(b.clone());
         }
         let length: Option<i64> = self.meta.with(|c| {
             Ok(c.query_row(
@@ -482,13 +545,17 @@ impl DataLayer {
             .optional()?)
         })?;
         let length = length.ok_or(DataError::BlobNotFound)? as u64;
-        let s = Arc::new(Mutex::new(BlobState {
-            length,
-            buffer: Extents::default(),
-            deleted: false,
-        }));
-        map.insert(id, s.clone());
-        Ok(s)
+        let b = Arc::new(Blob {
+            state: Mutex::new(BlobState {
+                length,
+                dirty: Extents::default(),
+                flushing: None,
+                deleted: false,
+            }),
+            gate: Mutex::new(()),
+        });
+        map.insert(id, b.clone());
+        Ok(b)
     }
 
     /// 按 tile 边界和 `max_object_size` 切分一段连续的写入。
@@ -590,7 +657,11 @@ impl DataLayer {
                     object_id: ObjectId(to16(oid)?),
                     checksum,
                     stored_size: stored as u64,
+                    locations: Vec::new(),
                 });
+            }
+            for row in &mut out {
+                row.locations = replica_locations(c, row.object_id)?;
             }
             Ok(out)
         })
@@ -598,20 +669,9 @@ impl DataLayer {
 
     /// 从某个副本取整个 object 并校验。
     fn fetch_object(&self, s: &SliceRow) -> Result<Vec<u8>, DataError> {
-        let locations: Vec<LocationId> = self.meta.with(|c| {
-            let mut stmt = c.prepare("SELECT location_id FROM replicas WHERE object_id=?1")?;
-            let rows = stmt.query_map(params![s.object_id.0.as_slice()], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })?;
-            let mut v = Vec::new();
-            for row in rows {
-                v.push(LocationId(to16(row?)?));
-            }
-            Ok(v)
-        })?;
         let mut corrupt = false;
-        for loc in locations {
-            let Some(store) = self.store(loc) else {
+        for loc in &s.locations {
+            let Some(store) = self.store(*loc) else {
                 continue;
             };
             match store.get(s.object_id) {
@@ -648,6 +708,9 @@ struct SliceRow {
     object_id: ObjectId,
     checksum: u32,
     stored_size: u64,
+    /// 取 slice 列表的同一时刻记下的副本位置。读者之后用它读 object，不再查询副本表：
+    /// object 被整理替换之后副本记录会立刻删除，但物理文件在宽限期内仍然在。
+    locations: Vec<LocationId>,
 }
 
 impl SliceRow {
@@ -738,9 +801,26 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
             object_id: ObjectId(to16(oid)?),
             checksum,
             stored_size: stored as u64,
+            locations: Vec::new(),
         });
     }
+    for row in &mut out {
+        row.locations = replica_locations(c, row.object_id)?;
+    }
     Ok(out)
+}
+
+fn replica_locations(
+    c: &rusqlite::Connection,
+    object: ObjectId,
+) -> Result<Vec<LocationId>, DataError> {
+    let mut stmt = c.prepare("SELECT location_id FROM replicas WHERE object_id=?1")?;
+    let rows = stmt.query_map(params![object.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut v = Vec::new();
+    for row in rows {
+        v.push(LocationId(to16(row?)?));
+    }
+    Ok(v)
 }
 
 /// 记录该 tile 被改动：版本加一，更新最后写入时间。

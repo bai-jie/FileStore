@@ -618,6 +618,149 @@ mod tests {
         assert_eq!(env.layer.read_at(id, 0, 4).unwrap(), vec![5; 4]);
     }
 
+    /// 多个线程各写自己的区间并读回，同时有线程在刷出、整理：每个线程任何时候都必须
+    /// 读到自己刚写下的内容，最后所有区间都是各自最后一次写入的值。
+    #[test]
+    fn concurrent_writers_flushers_and_compaction_stay_consistent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const THREADS: u64 = 4;
+        const REGION: u64 = 40;
+        const ROUNDS: u64 = 30;
+        let env = Env::with_compact_threshold(4);
+        env.control().set_delay(Duration::from_micros(200));
+        let id = env.layer.create().unwrap();
+        let done = AtomicBool::new(false);
+        let layer = &env.layer;
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    s.spawn(move || {
+                        let base = t * REGION;
+                        let mut last = 0u8;
+                        for round in 0..ROUNDS {
+                            last = (round as u8).wrapping_mul(7).wrapping_add(t as u8 + 1);
+                            let want = vec![last; REGION as usize];
+                            layer.write_at(id, base, &want).unwrap();
+                            assert_eq!(
+                                layer.read_at(id, base, REGION).unwrap(),
+                                want,
+                                "写后读 线程 {t} 轮 {round}"
+                            );
+                            if round % 3 == 0 {
+                                layer.flush(id).unwrap();
+                                assert_eq!(
+                                    layer.read_at(id, base, REGION).unwrap(),
+                                    want,
+                                    "刷出后读 线程 {t} 轮 {round}"
+                                );
+                            }
+                        }
+                        last
+                    })
+                })
+                .collect();
+            let background = s.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    layer.flush(id).unwrap();
+                    layer.compact_blob(id, true).unwrap();
+                }
+            });
+            // 写线程里的断言失败时也要让后台线程停下，否则测试会挂住。
+            let results: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
+            done.store(true, Ordering::SeqCst);
+            let background = background.join();
+            let lasts: Vec<u8> = results.into_iter().map(|r| r.unwrap()).collect();
+            background.unwrap();
+            layer.flush(id).unwrap();
+            for (t, last) in lasts.iter().enumerate() {
+                let got = layer.read_at(id, t as u64 * REGION, REGION).unwrap();
+                assert_eq!(got, vec![*last; REGION as usize], "最终内容 线程 {t}");
+            }
+        });
+        env.control().set_delay(Duration::ZERO);
+        env.visible_accounting().unwrap();
+        env.reclaim_everything();
+        env.check_no_leaks().unwrap();
+    }
+
+    #[test]
+    fn delete_does_not_wait_for_a_slow_flush() {
+        let env = Env::with_compact_threshold(usize::MAX);
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, &[5; 60]).unwrap();
+        env.control().set_delay(Duration::from_millis(40));
+        let layer = &env.layer;
+        std::thread::scope(|s| {
+            let flush = s.spawn(|| layer.flush(id));
+            std::thread::sleep(Duration::from_millis(80));
+            let start = std::time::Instant::now();
+            layer.delete(id).unwrap();
+            assert!(
+                start.elapsed() < Duration::from_millis(200),
+                "delete 等了 {:?}",
+                start.elapsed()
+            );
+            // 进行中的刷出提交时发现 blob 已经不存在，放弃。
+            assert_eq!(flush.join().unwrap(), Err(DataError::BlobNotFound));
+        });
+        env.control().set_delay(Duration::ZERO);
+        assert_eq!(env.layer.length(id), Err(DataError::BlobNotFound));
+        env.reclaim_everything();
+        env.check_no_leaks().unwrap();
+        assert_eq!(env.control().object_count(), 0);
+    }
+
+    #[test]
+    fn truncate_waits_for_the_flush_in_progress() {
+        let env = Env::with_compact_threshold(usize::MAX);
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, &[5; 30]).unwrap();
+        env.control().set_delay(Duration::from_millis(30));
+        let layer = &env.layer;
+        std::thread::scope(|s| {
+            let flush = s.spawn(|| layer.flush(id));
+            std::thread::sleep(Duration::from_millis(40));
+            // 刷出还没结束，截断要排在它后面。
+            layer.truncate(id, 4).unwrap();
+            flush.join().unwrap().unwrap();
+        });
+        env.control().set_delay(Duration::ZERO);
+        assert_eq!(env.layer.length(id).unwrap(), 4);
+        assert_eq!(env.layer.read_at(id, 0, 100).unwrap(), vec![5; 4]);
+        // 持久的状态也一样：重启之后还是 4 字节。
+        let mut env = env;
+        env.restart();
+        assert_eq!(env.layer.length(id).unwrap(), 4);
+        assert_eq!(env.layer.read_at(id, 0, 100).unwrap(), vec![5; 4]);
+        env.visible_accounting().unwrap();
+        env.reclaim_everything();
+        env.check_no_leaks().unwrap();
+    }
+
+    #[test]
+    fn a_failed_flush_puts_its_data_back_under_newer_writes() {
+        let env = Env::with_compact_threshold(usize::MAX);
+        let id = env.layer.create().unwrap();
+        env.layer.write_at(id, 0, b"aaaaaaaa").unwrap();
+        env.control().set_delay(Duration::from_millis(50));
+        env.control()
+            .fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+        let layer = &env.layer;
+        std::thread::scope(|s| {
+            let flush = s.spawn(|| layer.flush(id));
+            std::thread::sleep(Duration::from_millis(15));
+            // 刷出进行中的写入，覆盖其中一部分。
+            layer.write_at(id, 2, b"XY").unwrap();
+            assert_eq!(layer.read_at(id, 0, 8).unwrap(), b"aaXYaaaa");
+            assert!(matches!(flush.join().unwrap(), Err(DataError::Storage(_))));
+        });
+        env.control().set_delay(Duration::ZERO);
+        // 失败的刷出把数据退回缓冲，新写入仍然盖在上面。
+        assert_eq!(env.layer.read_at(id, 0, 8).unwrap(), b"aaXYaaaa");
+        env.layer.flush(id).unwrap();
+        assert_eq!(env.layer.read_at(id, 0, 8).unwrap(), b"aaXYaaaa");
+    }
+
     #[test]
     fn a_failed_flush_keeps_the_buffer_for_a_retry() {
         let env = Env::new();

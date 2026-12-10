@@ -75,6 +75,22 @@ impl Extents {
         }
     }
 
+    /// 只拷贝与 `[start, end)` 重叠的部分。
+    pub fn clip(&self, start: u64, end: u64) -> Extents {
+        let mut out = Extents::default();
+        for (s, v) in self.map.range(..end) {
+            let v_end = s + v.len() as u64;
+            if v_end <= start {
+                continue;
+            }
+            let from = (*s).max(start);
+            let to = v_end.min(end);
+            out.map
+                .insert(from, v[(from - s) as usize..(to - s) as usize].to_vec());
+        }
+        out
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (u64, &[u8])> {
         self.map.iter().map(|(s, v)| (*s, v.as_slice()))
     }
@@ -115,6 +131,24 @@ mod tests {
     }
 
     proptest! {
+        /// 先裁剪再叠加，等于直接叠加到同一段范围上。
+        #[test]
+        fn clip_then_overlay_equals_overlay(
+            writes in prop::collection::vec((0u64..40, prop::collection::vec(any::<u8>(), 1..12)), 0..12),
+            start in 0u64..50,
+            len in 0u64..30,
+        ) {
+            let mut e = Extents::default();
+            for (off, data) in &writes {
+                e.write(*off, data);
+            }
+            let mut direct = vec![7u8; len as usize];
+            e.overlay(start, &mut direct);
+            let mut clipped = vec![7u8; len as usize];
+            e.clip(start, start + len).overlay(start, &mut clipped);
+            prop_assert_eq!(direct, clipped);
+        }
+
         /// 无论怎么写，叠加出来的结果都等于按顺序直接往字节数组里写。
         #[test]
         fn overlay_equals_plain_byte_array(
