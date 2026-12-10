@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b6631176aaeeb8982f1c9b01e914705b705c7f4bb1dec912870808bf74689c0b # shrinks to steps = [Write { off: 0, data: [0] }, Flush, Offline(0, true), Drain(0, true), Reconcile]

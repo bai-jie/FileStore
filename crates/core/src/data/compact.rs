@@ -110,7 +110,7 @@ impl DataLayer {
         let mut uploaded = Vec::new();
         for (run_start, buf) in &new_data {
             for (chunk_start, chunk) in self.split(*run_start, buf) {
-                uploaded.push(self.upload(chunk_start, chunk)?);
+                uploaded.push(self.upload(id, chunk_start, chunk)?);
             }
         }
 
@@ -145,22 +145,7 @@ impl DataLayer {
                 return Ok(CompactOutcome::Conflict);
             }
             for u in &uploaded {
-                let n = tx.execute(
-                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
-                    params![u.object_id.0.as_slice(), u.location.0.as_slice()],
-                )?;
-                if n == 0 {
-                    return Err(DataError::RegistrationLost);
-                }
-                tx.execute(
-                    "INSERT INTO objects(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
-                     VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
-                    params![u.object_id.0.as_slice(), u.len as i64, u.checksum],
-                )?;
-                tx.execute(
-                    "INSERT INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, NULL)",
-                    params![u.object_id.0.as_slice(), u.location.0.as_slice()],
-                )?;
+                super::commit_object(&tx, u)?;
             }
             tx.execute(
                 "DELETE FROM slices WHERE blob_id=?1 AND tile_idx=?2",

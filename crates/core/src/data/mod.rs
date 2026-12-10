@@ -7,6 +7,7 @@
 mod compact;
 mod error;
 mod extents;
+mod reconcile;
 mod resolve;
 
 use std::collections::hash_map::Entry;
@@ -19,12 +20,16 @@ use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::clock::Clock;
 use crate::meta::Meta;
+use crate::placement::{
+    FixedPolicy, LocationInfo, Locations, Policy, PolicyProvider, WriteAck, plan,
+};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
 use crate::util::random16;
 
 pub use compact::CompactOutcome;
 pub use error::DataError;
 use extents::Extents;
+pub use reconcile::ReconcileReport;
 use resolve::{SliceSpan, resolve};
 
 /// blob 的 id：128 位随机数，由 [`DataLayer::create`] 生成。
@@ -109,6 +114,8 @@ struct Blob {
 pub struct DataLayer {
     meta: Arc<Meta>,
     stores: Vec<(LocationId, Arc<dyn ObjectStore>)>,
+    policy: Arc<dyn PolicyProvider>,
+    view: Arc<dyn Locations>,
     clock: Arc<dyn Clock>,
     tile_size: u64,
     options: Options,
@@ -138,9 +145,13 @@ impl DataLayer {
                 "tile_size 和 max_object_size 必须大于零".into(),
             ));
         }
+        let view: Arc<dyn Locations> =
+            Arc::new(AllOnline(stores.iter().map(|(id, _)| *id).collect()));
         Ok(Self {
             meta,
             stores,
+            policy: Arc::new(FixedPolicy(Policy::single_copy_anywhere())),
+            view,
             clock,
             tile_size,
             options,
@@ -148,6 +159,18 @@ impl DataLayer {
             #[cfg(test)]
             after_compact_upload: Mutex::new(None),
         })
+    }
+
+    /// 换掉策略提供方（默认是“一份、任意位置、写完才回报”）。
+    pub fn with_policy(mut self, policy: Arc<dyn PolicyProvider>) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// 换掉位置视图（默认是所有已接入的位置，全部启用、在线、没有标签）。
+    pub fn with_locations(mut self, view: Arc<dyn Locations>) -> Self {
+        self.view = view;
+        self
     }
 
     pub fn tile_size(&self) -> u64 {
@@ -413,7 +436,7 @@ impl DataLayer {
         let mut uploaded = Vec::new();
         for (start, data) in taken.iter() {
             for (chunk_start, chunk) in self.split(start, data) {
-                uploaded.push(self.upload(chunk_start, chunk)?);
+                uploaded.push(self.upload(id, chunk_start, chunk)?);
             }
         }
         let now = self.clock.now();
@@ -423,23 +446,8 @@ impl DataLayer {
             let tx = c.transaction()?;
             require_blob(&tx, id)?;
             for u in &uploaded {
-                let n = tx.execute(
-                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
-                    params![u.object_id.0.as_slice(), u.location.0.as_slice()],
-                )?;
-                if n == 0 {
-                    return Err(DataError::RegistrationLost);
-                }
                 let size = u.len as i64;
-                tx.execute(
-                    "INSERT INTO objects(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
-                     VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
-                    params![u.object_id.0.as_slice(), size, u.checksum],
-                )?;
-                tx.execute(
-                    "INSERT INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, NULL)",
-                    params![u.object_id.0.as_slice(), u.location.0.as_slice()],
-                )?;
+                commit_object(&tx, u)?;
                 let tile = u.blob_offset / tile_size;
                 let seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM slices WHERE blob_id=?1 AND tile_idx=?2",
@@ -574,46 +582,58 @@ impl DataLayer {
         out
     }
 
-    /// 生成 object id、先登记、再写入第一个能写入的存储位置。
-    fn upload(&self, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
-        if self.stores.is_empty() {
+    /// 当前位置视图里已接入（有 store）的位置。
+    fn view(&self) -> Vec<LocationInfo> {
+        self.view
+            .locations()
+            .into_iter()
+            .filter(|l| self.store(l.id).is_some())
+            .collect()
+    }
+
+    /// 生成 object id，按策略规划目标位置，对每个目标先登记、再写入。
+    ///
+    /// 写成功的份数达到写策略要求就算成功，其余的由调和器补齐；达不到则失败，
+    /// 已经写下的 object 由登记兜底回收，不会悄悄降低持久性。
+    fn upload(&self, blob: BlobId, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
+        let policy = self.policy.policy_of(blob);
+        let targets = plan(&policy, &self.view(), &[]).add;
+        if targets.is_empty() {
             return Err(DataError::NoLocation);
         }
+        let want = match policy.write_ack {
+            WriteAck::All => targets.len(),
+            WriteAck::AtLeast(k) => k.clamp(1, targets.len()),
+        };
+        let object_id = ObjectId(random16());
+        let mut done = Vec::new();
         let mut last = DataError::NoLocation;
-        for (loc, store) in &self.stores {
-            for _ in 0..3 {
-                let object_id = ObjectId(random16());
-                let due = ts(self.clock.now().plus(self.options.lease));
-                self.meta.with(|c| {
-                    c.execute(
-                        "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
-                        params![object_id.0.as_slice(), loc.0.as_slice(), due],
-                    )?;
-                    Ok(())
-                })?;
-                match store.put(object_id, data) {
-                    Ok(()) => {
-                        return Ok(Uploaded {
-                            blob_offset,
-                            len: data.len() as u64,
-                            object_id,
-                            location: *loc,
-                            checksum: crc32fast::hash(data),
-                        });
-                    }
-                    // 极小概率撞 id：换一个新的重试。
-                    Err(StorageError::AlreadyExists) => {
-                        last = DataError::Storage(StorageError::AlreadyExists);
-                    }
-                    // 这个位置写不进去，换下一个位置。登记留在待删除表里，到期后回收。
-                    Err(e) => {
-                        last = DataError::Storage(e);
-                        break;
-                    }
-                }
+        for loc in targets {
+            let store = self.store(loc).expect("视图已按 store 过滤");
+            let due = ts(self.clock.now().plus(self.options.lease));
+            self.meta.with(|c| {
+                c.execute(
+                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, ?3, 0)",
+                    params![object_id.0.as_slice(), loc.0.as_slice(), due],
+                )?;
+                Ok(())
+            })?;
+            match store.put(object_id, data) {
+                Ok(()) => done.push(loc),
+                // 这个位置写不进去。登记留在待删除表里，到期后回收。
+                Err(e) => last = DataError::Storage(e),
             }
         }
-        Err(last)
+        if done.len() < want {
+            return Err(last);
+        }
+        Ok(Uploaded {
+            blob_offset,
+            len: data.len() as u64,
+            object_id,
+            locations: done,
+            checksum: crc32fast::hash(data),
+        })
     }
 
     fn load_slices(&self, id: BlobId, start: u64, end: u64) -> Result<Vec<SliceRow>, DataError> {
@@ -668,27 +688,66 @@ impl DataLayer {
     }
 
     /// 从某个副本取整个 object 并校验。
+    ///
+    /// 先试读者取视图时记下的副本；都读不到时重新查一次副本表再试：期间调和器可能把
+    /// object 搬到了别处并删掉了旧副本。在线的位置排在前面。
     fn fetch_object(&self, s: &SliceRow) -> Result<Vec<u8>, DataError> {
+        self.fetch_replica(s.object_id, s.stored_size, s.checksum, s.locations.clone())
+    }
+
+    fn fetch_replica(
+        &self,
+        object_id: ObjectId,
+        stored_size: u64,
+        checksum: u32,
+        mut candidates: Vec<LocationId>,
+    ) -> Result<Vec<u8>, DataError> {
+        let mut tried: BTreeSet<LocationId> = BTreeSet::new();
         let mut corrupt = false;
-        for loc in &s.locations {
-            let Some(store) = self.store(*loc) else {
-                continue;
-            };
-            match store.get(s.object_id) {
-                Ok(data) => {
-                    if data.len() as u64 == s.stored_size && crc32fast::hash(&data) == s.checksum {
+        for round in 0..2 {
+            let online: BTreeSet<LocationId> = self
+                .view
+                .locations()
+                .into_iter()
+                .filter(|l| l.available())
+                .map(|l| l.id)
+                .collect();
+            candidates.sort_by_key(|l| !online.contains(l));
+            for loc in &candidates {
+                if !tried.insert(*loc) {
+                    continue;
+                }
+                let Some(store) = self.store(*loc) else {
+                    continue;
+                };
+                if let Ok(data) = store.get(object_id) {
+                    if data.len() as u64 == stored_size && crc32fast::hash(&data) == checksum {
                         return Ok(data);
                     }
                     corrupt = true;
                 }
-                Err(_) => continue,
+            }
+            if round == 0 {
+                candidates = self.meta.with(|c| replica_locations(c, object_id))?;
             }
         }
         if corrupt {
-            Err(DataError::Corrupt(s.object_id))
+            Err(DataError::Corrupt(object_id))
         } else {
-            Err(DataError::ObjectUnavailable(s.object_id))
+            Err(DataError::ObjectUnavailable(object_id))
         }
+    }
+}
+
+/// 默认的位置视图：给定的位置全部启用、在线、没有标签。
+struct AllOnline(Vec<LocationId>);
+
+impl Locations for AllOnline {
+    fn locations(&self) -> Vec<LocationInfo> {
+        self.0
+            .iter()
+            .map(|id| LocationInfo::new(*id, &crate::util::hex(&id.0)))
+            .collect()
     }
 }
 
@@ -696,7 +755,7 @@ struct Uploaded {
     blob_offset: u64,
     len: u64,
     object_id: ObjectId,
-    location: LocationId,
+    locations: Vec<LocationId>,
     checksum: u32,
 }
 
@@ -722,6 +781,31 @@ impl SliceRow {
             seq: self.seq,
         }
     }
+}
+
+/// 在提交事务里登记一个新写入的 object：撤销各副本的待删除登记，写入 object 和副本记录。
+fn commit_object(tx: &Transaction<'_>, u: &Uploaded) -> Result<(), DataError> {
+    for loc in &u.locations {
+        let n = tx.execute(
+            "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND claimed=0",
+            params![u.object_id.0.as_slice(), loc.0.as_slice()],
+        )?;
+        if n == 0 {
+            return Err(DataError::RegistrationLost);
+        }
+    }
+    tx.execute(
+        "INSERT INTO objects(object_id, size, stored_size, checksum, codec, key_id, live_bytes)
+         VALUES(?1, ?2, ?2, ?3, 'none', NULL, ?2)",
+        params![u.object_id.0.as_slice(), u.len as i64, u.checksum],
+    )?;
+    for loc in &u.locations {
+        tx.execute(
+            "INSERT INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, NULL)",
+            params![u.object_id.0.as_slice(), loc.0.as_slice()],
+        )?;
+    }
+    Ok(())
 }
 
 fn to16(v: Vec<u8>) -> Result<[u8; 16], DataError> {

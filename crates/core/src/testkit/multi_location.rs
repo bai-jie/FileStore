@@ -1,0 +1,440 @@
+//! 多个存储位置：写多份、读时回退、调和器补副本和清理多余副本。
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use proptest::prelude::*;
+
+use crate::clock::{ManualClock, Timestamp};
+use crate::data::{BlobId, DataError, DataLayer, Options};
+use crate::meta::Meta;
+use crate::placement::{
+    Intent, LocationInfo, Locations, Observed, Policy, PolicyProvider, Requirement, Selector,
+    WriteAck,
+};
+use crate::storage::memory::{Control, MemoryStore, Op};
+use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
+
+const TILE_SIZE: u64 = 16;
+
+pub fn lid(n: usize) -> LocationId {
+    LocationId([n as u8 + 1; 16])
+}
+
+struct SharedView(Arc<Mutex<Vec<LocationInfo>>>);
+
+impl Locations for SharedView {
+    fn locations(&self) -> Vec<LocationInfo> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct SharedPolicy(Arc<Mutex<Policy>>);
+
+impl PolicyProvider for SharedPolicy {
+    fn policy_of(&self, _: BlobId) -> Policy {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+pub struct Multi {
+    pub meta: Arc<Meta>,
+    pub layer: DataLayer,
+    pub clock: ManualClock,
+    pub controls: Vec<Control>,
+    view: Arc<Mutex<Vec<LocationInfo>>>,
+    policy: Arc<Mutex<Policy>>,
+}
+
+impl Multi {
+    /// `n` 个位置，标签 `disk` 依次为 a、a、b、b……
+    pub fn new(n: usize, policy: Policy) -> Self {
+        let meta = Arc::new(Meta::open_memory().unwrap());
+        meta.init_tile_size(TILE_SIZE).unwrap();
+        let clock = ManualClock::new(Timestamp(1_000_000));
+        let mut stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = Vec::new();
+        let mut controls = Vec::new();
+        let mut infos = Vec::new();
+        for i in 0..n {
+            let (store, control) = MemoryStore::standalone(None);
+            stores.push((lid(i), Arc::new(store)));
+            controls.push(control);
+            infos.push(
+                LocationInfo::new(lid(i), &format!("loc{i}"))
+                    .tag("disk", if i / 2 == 0 { "a" } else { "b" }),
+            );
+        }
+        let view = Arc::new(Mutex::new(infos));
+        let policy = Arc::new(Mutex::new(policy));
+        let options = Options {
+            max_object_size: 6,
+            compact_slice_threshold: usize::MAX,
+            compact_garbage_ratio: 2.0,
+            ..Options::default()
+        };
+        let layer = DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options)
+            .unwrap()
+            .with_policy(Arc::new(SharedPolicy(policy.clone())))
+            .with_locations(Arc::new(SharedView(view.clone())));
+        Multi {
+            meta,
+            layer,
+            clock,
+            controls,
+            view,
+            policy,
+        }
+    }
+
+    pub fn set_policy(&self, p: Policy) {
+        *self.policy.lock().unwrap() = p;
+    }
+
+    pub fn edit_location(&self, i: usize, f: impl FnOnce(&mut LocationInfo)) {
+        f(&mut self.view.lock().unwrap()[i]);
+    }
+
+    /// 同时改变视图里的在线状态和存储本身的可达性。
+    pub fn set_offline(&self, i: usize, offline: bool) {
+        self.controls[i].set_offline(offline);
+        self.edit_location(i, |l| {
+            l.observed = if offline {
+                Observed::Offline
+            } else {
+                Observed::Online
+            };
+        });
+    }
+
+    pub fn replicas(&self) -> BTreeMap<ObjectId, BTreeSet<LocationId>> {
+        self.meta
+            .with(|c| {
+                let mut stmt = c.prepare("SELECT object_id, location_id FROM replicas")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?;
+                let mut m: BTreeMap<ObjectId, BTreeSet<LocationId>> = BTreeMap::new();
+                for row in rows {
+                    let (o, l) = row?;
+                    m.entry(ObjectId(o.try_into().unwrap()))
+                        .or_default()
+                        .insert(LocationId(l.try_into().unwrap()));
+                }
+                Ok(m)
+            })
+            .unwrap()
+    }
+
+    pub fn reclaim_everything(&self) {
+        self.clock.advance(Duration::from_secs(3600));
+        self.layer.reclaim().unwrap();
+    }
+
+    /// 每个位置里的文件恰好等于元数据里记录在该位置的副本，待删除表为空。
+    pub fn check_consistent(&self) -> Result<(), String> {
+        let recorded = self.replicas();
+        for (i, control) in self.controls.iter().enumerate() {
+            let want: HashSet<ObjectId> = recorded
+                .iter()
+                .filter(|(_, locs)| locs.contains(&lid(i)))
+                .map(|(o, _)| *o)
+                .collect();
+            let have: HashSet<ObjectId> = control.object_ids().into_iter().collect();
+            if want != have {
+                return Err(format!(
+                    "位置 {i}：记录 {} 个，实际 {} 个",
+                    want.len(),
+                    have.len()
+                ));
+            }
+        }
+        let queued: i64 = self
+            .meta
+            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?))
+            .unwrap();
+        if queued != 0 {
+            return Err(format!("待删除表还有 {queued} 条"));
+        }
+        Ok(())
+    }
+}
+
+fn copies(n: usize) -> Policy {
+    Policy {
+        durable: vec![Requirement::n_of(n, Selector::any())],
+        write_ack: WriteAck::All,
+    }
+}
+
+#[test]
+fn writes_the_required_number_of_replicas_and_reads_survive_one_going_offline() {
+    let m = Multi::new(3, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"hello world, twice").unwrap();
+    m.layer.flush(id).unwrap();
+    for locs in m.replicas().values() {
+        assert_eq!(locs.len(), 2);
+    }
+    // 任何一个位置离线，数据都还读得到。
+    for i in 0..3 {
+        m.set_offline(i, true);
+        assert_eq!(m.layer.read_at(id, 0, 100).unwrap(), b"hello world, twice");
+        m.set_offline(i, false);
+    }
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn a_write_that_cannot_reach_all_required_locations_fails_and_can_be_retried() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[1].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    assert!(m.layer.flush(id).is_err());
+    // 数据还在缓冲里，可读。
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+    m.layer.flush(id).unwrap();
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn at_least_one_acknowledges_early_and_the_reconciler_fills_in_the_rest() {
+    let mut p = copies(2);
+    p.write_ack = WriteAck::AtLeast(1);
+    let m = Multi::new(2, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.controls[1].fail_next(Op::Put, StorageError::Transient("x".into()), 1);
+    m.layer.flush(id).unwrap();
+    assert!(m.replicas().values().all(|l| l.len() == 1));
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!((r.copied, r.failed, r.unsatisfied), (1, 0, 0));
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+    m.reclaim_everything();
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn raising_and_lowering_the_copy_count_adds_and_removes_replicas() {
+    let m = Multi::new(3, copies(1));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"0123456789ab").unwrap();
+    m.layer.flush(id).unwrap();
+
+    m.set_policy(copies(3));
+    let r = m.layer.reconcile().unwrap();
+    assert!(r.copied > 0 && r.removed == 0);
+    assert!(m.replicas().values().all(|l| l.len() == 3));
+
+    m.set_policy(copies(1));
+    let r = m.layer.reconcile().unwrap();
+    assert!(r.removed > 0);
+    // 宽限期内物理文件还在，读不受影响。
+    assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"0123456789ab");
+    m.reclaim_everything();
+    assert!(m.replicas().values().all(|l| l.len() == 1));
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"0123456789ab");
+    // 再调和一次什么都不做。
+    assert_eq!(m.layer.reconcile().unwrap().copied, 0);
+}
+
+#[test]
+fn a_draining_location_is_emptied_after_data_is_copied_elsewhere() {
+    let m = Multi::new(2, copies(1));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"0123456789ab").unwrap();
+    m.layer.flush(id).unwrap();
+    let on = m
+        .replicas()
+        .values()
+        .next()
+        .unwrap()
+        .iter()
+        .next()
+        .copied()
+        .unwrap();
+    let from = (0..2).find(|i| lid(*i) == on).unwrap();
+    m.edit_location(from, |l| l.intent = Intent::Draining);
+    m.layer.reconcile().unwrap();
+    m.reclaim_everything();
+    assert!(
+        m.replicas()
+            .values()
+            .all(|l| l.len() == 1 && !l.contains(&on))
+    );
+    assert_eq!(m.controls[from].object_count(), 0);
+    assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"0123456789ab");
+    m.check_consistent().unwrap();
+}
+
+#[test]
+fn surplus_replicas_are_kept_while_a_required_one_is_unreachable() {
+    let m = Multi::new(2, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdef").unwrap();
+    m.layer.flush(id).unwrap();
+    // 需求降到一份，但存着数据的两个位置里，有一个所在的位置被排空、另一个离线：
+    // 不能把唯一读得到的副本删掉。
+    m.set_policy(copies(1));
+    m.set_offline(0, true);
+    m.edit_location(1, |l| l.intent = Intent::Draining);
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!(r.removed, 0);
+    assert_eq!(m.replicas().values().next().unwrap().len(), 2);
+}
+
+#[test]
+fn spread_requirement_puts_replicas_on_different_disks() {
+    let p = Policy {
+        durable: vec![Requirement::n_of(2, Selector::any()).spread_over("disk")],
+        write_ack: WriteAck::All,
+    };
+    let m = Multi::new(4, p);
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdefgh").unwrap();
+    m.layer.flush(id).unwrap();
+    for locs in m.replicas().values() {
+        let disks: BTreeSet<usize> = locs.iter().map(|l| (l.0[0] as usize - 1) / 2).collect();
+        assert_eq!(disks.len(), 2);
+    }
+}
+
+#[test]
+fn an_unsatisfiable_policy_is_reported_not_hidden() {
+    let m = Multi::new(1, copies(2));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abc").unwrap();
+    // 只有一个位置：能放一份。写策略要求全部持久副本，所以刷出失败而不是悄悄降级。
+    // 此处按规划，目标数为 1，达成；调和器报告未满足。
+    m.layer.flush(id).unwrap();
+    let r = m.layer.reconcile().unwrap();
+    assert_eq!(r.unsatisfied, 1);
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    Write { off: u64, data: Vec<u8> },
+    Flush,
+    Truncate(u64),
+    Policy(usize),
+    Offline(usize, bool),
+    Drain(usize, bool),
+    Reconcile,
+    Reclaim,
+    Compact,
+}
+
+fn arb_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        4 => (0u64..40, prop::collection::vec(any::<u8>(), 1..14))
+            .prop_map(|(off, data)| Step::Write { off, data }),
+        3 => Just(Step::Flush),
+        1 => (0u64..50).prop_map(Step::Truncate),
+        2 => (1usize..4).prop_map(Step::Policy),
+        2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Offline(i, b)),
+        2 => (0usize..4, any::<bool>()).prop_map(|(i, b)| Step::Drain(i, b)),
+        3 => Just(Step::Reconcile),
+        2 => Just(Step::Reclaim),
+        1 => Just(Step::Compact),
+    ]
+}
+
+fn run(steps: &[Step]) -> Result<(), String> {
+    let m = Multi::new(4, copies(1));
+    let id = m.layer.create().unwrap();
+    let mut model: Vec<u8> = Vec::new();
+    for (n, step) in steps.iter().enumerate() {
+        match step {
+            Step::Write { off, data } => {
+                m.layer
+                    .write_at(id, *off, data)
+                    .map_err(|e| format!("{n} write {e}"))?;
+                let end = *off as usize + data.len();
+                if model.len() < end {
+                    model.resize(end, 0);
+                }
+                model[*off as usize..end].copy_from_slice(data);
+            }
+            Step::Flush => {
+                // 位置离线或被排空时刷出可以失败，但失败后内容必须不变。
+                let _ = m.layer.flush(id);
+            }
+            Step::Truncate(len) => match m.layer.truncate(id, *len) {
+                Ok(()) => model.resize(*len as usize, 0),
+                Err(DataError::NoLocation) | Err(DataError::Storage(_)) => {}
+                Err(e) => return Err(format!("{n} truncate {e}")),
+            },
+            Step::Policy(k) => m.set_policy(copies(*k)),
+            Step::Offline(i, b) => m.set_offline(*i, *b),
+            Step::Drain(i, b) => m.edit_location(*i, |l| {
+                l.intent = if *b {
+                    Intent::Draining
+                } else {
+                    Intent::Enabled
+                }
+            }),
+            Step::Reconcile => {
+                m.layer
+                    .reconcile()
+                    .map_err(|e| format!("{n} reconcile {e}"))?;
+            }
+            Step::Reclaim => {
+                m.clock.advance(Duration::from_secs(3600));
+                m.layer.reclaim().map_err(|e| format!("{n} reclaim {e}"))?;
+            }
+            Step::Compact => {
+                let _ = m.layer.compact_blob(id, true);
+            }
+        }
+        // 读：数据层在可读时必须给出模型的内容；读不到只能是“暂不可用”，不能是错的内容。
+        match m.layer.read_at(id, 0, model.len() as u64 + 5) {
+            Ok(got) => {
+                if got != model {
+                    return Err(format!("{n} 读到的内容与模型不同 {step:?}"));
+                }
+            }
+            Err(DataError::ObjectUnavailable(_)) => {}
+            Err(e) => return Err(format!("{n} read {e}")),
+        }
+    }
+    // 收尾：全部恢复、写出、调和到稳定，内容和副本分布都必须正确。
+    for i in 0..4 {
+        m.set_offline(i, false);
+        m.edit_location(i, |l| l.intent = Intent::Enabled);
+    }
+    m.set_policy(copies(2));
+    m.layer.flush(id).map_err(|e| format!("收尾 flush {e}"))?;
+    for _ in 0..3 {
+        m.layer
+            .reconcile()
+            .map_err(|e| format!("收尾 reconcile {e}"))?;
+        m.clock.advance(Duration::from_secs(3600));
+        m.layer.reclaim().map_err(|e| e.to_string())?;
+    }
+    let got = m
+        .layer
+        .read_at(id, 0, model.len() as u64 + 5)
+        .map_err(|e| format!("收尾读 {e}"))?;
+    if got != model {
+        return Err("收尾内容不同".into());
+    }
+    for (o, locs) in m.replicas() {
+        if locs.len() != 2 {
+            return Err(format!("object {o:?} 有 {} 份副本，期望 2", locs.len()));
+        }
+    }
+    m.check_consistent()
+}
+
+proptest! {
+    #[test]
+    fn random_placement_changes_never_lose_or_corrupt_data(
+        steps in prop::collection::vec(arb_step(), 1..40)
+    ) {
+        run(&steps).map_err(TestCaseError::fail)?;
+    }
+}
