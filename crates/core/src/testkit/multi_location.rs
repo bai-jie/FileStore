@@ -83,7 +83,6 @@ impl Multi {
             compact_garbage_ratio: 2.0,
             lease,
             gc_grace,
-            ..Options::default()
         };
         let layer = DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options)
             .unwrap()
