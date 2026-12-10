@@ -1,0 +1,10 @@
+[package]
+name = "filestore-fuse"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+filestore-core = { path = "../core" }
+fuser = { version = "*", default-features = false }
+libc = "0.2"

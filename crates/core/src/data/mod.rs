@@ -221,6 +221,26 @@ impl DataLayer {
         })
     }
 
+    /// 所有已接入存储位置的总空间和可用空间（只算报告了数值的位置，查询失败的跳过）。
+    pub fn capacity(&self) -> (u64, u64) {
+        let (mut total, mut free) = (0u64, 0u64);
+        for (_, store) in &self.stores {
+            if let Ok(st) = store.stat() {
+                total = total.saturating_add(st.total.unwrap_or(0));
+                free = free.saturating_add(st.free.unwrap_or(0));
+            }
+        }
+        (total, free)
+    }
+
+    /// 刷出所有有未提交数据的 blob，返回失败的个数。卸载或退出之前调用。
+    pub fn flush_all(&self) -> usize {
+        let ids: Vec<BlobId> = self.blobs.lock().unwrap().keys().copied().collect();
+        ids.into_iter()
+            .filter(|id| !matches!(self.flush(*id), Ok(()) | Err(DataError::BlobNotFound)))
+            .count()
+    }
+
     /// 删除 blob。之后对它的所有调用返回“不存在”；重复删除返回“不存在”。
     ///
     /// 不等进行中的刷出：丢弃缓冲、标记为已删除后立刻返回；进行中的刷出在提交时

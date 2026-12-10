@@ -7,6 +7,8 @@ publish.workspace = true
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "env"] }
 filestore-core = { path = "../core" }
+filestore-fuse = { path = "../fuse" }
+ctrlc = { version = "3", features = ["termination"] }
 
 [[bin]]
 name = "filestore"

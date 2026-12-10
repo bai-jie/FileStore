@@ -10,7 +10,7 @@ use std::sync::Arc;
 mod files;
 
 use clap::{Parser, Subcommand};
-use filestore_core::clock::SystemClock;
+use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::data::{BlobId, DataLayer, Options};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
@@ -44,6 +44,13 @@ enum Command {
     /// 维护
     #[command(subcommand)]
     Maintain(MaintainCommand),
+    /// 把文件系统挂载到一个目录，前台运行，Ctrl-C 或 fusermount3 -u 卸载
+    Mount {
+        mountpoint: PathBuf,
+        /// 允许其他用户访问（需要 /etc/fuse.conf 启用 user_allow_other，超级用户除外）
+        #[arg(long)]
+        allow_other: bool,
+    },
     /// 文件和目录
     #[command(flatten)]
     File(files::FileCommand),
@@ -199,6 +206,19 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
             let meta = open_meta(&cli.db, false)?;
             meta.init_tile_size(tile_size).map_err(|e| e.to_string())?;
+            // 根目录属于创建文件系统的用户（元数据库文件的属主）。
+            let owner = std::fs::metadata(cli.db.as_ref().ok_or("需要 --db")?)
+                .map_err(|e| e.to_string())?;
+            {
+                use std::os::unix::fs::MetadataExt;
+                filestore_core::naming::init_root(
+                    &meta,
+                    owner.uid(),
+                    owner.gid(),
+                    SystemClock.now(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
             println!("已创建，tile 大小 {tile_size} 字节");
         }
         Command::Fs(FsCommand::Info) => {
@@ -274,6 +294,26 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Fs(FsCommand::Policy { copies, spread }) => {
             let meta = open_meta(&cli.db, true)?;
             policy_store::set(&meta, copies, spread.as_deref()).map_err(|e| e.to_string())?;
+        }
+        Command::Mount {
+            mountpoint,
+            allow_other,
+        } => {
+            let (meta, layer) = open_all(&cli.db)?;
+            let fs = Arc::new(
+                filestore_core::naming::Fs::new(meta, Arc::new(layer), Arc::new(SystemClock))
+                    .map_err(|e| e.to_string())?,
+            );
+            // Ctrl-C 和终止信号：请内核卸载，挂载调用随之返回，剩余数据在返回后刷出。
+            let target = mountpoint.clone();
+            ctrlc::set_handler(move || {
+                let _ = std::process::Command::new("fusermount3")
+                    .arg("-u")
+                    .arg(&target)
+                    .status();
+            })
+            .map_err(|e| e.to_string())?;
+            filestore_fuse::mount(fs, &mountpoint, allow_other).map_err(|e| e.to_string())?;
         }
         Command::File(cmd) => {
             let (meta, layer) = open_all(&cli.db)?;

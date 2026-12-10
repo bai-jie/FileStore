@@ -249,6 +249,20 @@ struct OpenState {
     dirty_time: Option<Timestamp>,
 }
 
+/// 创建根目录（已存在则不动）。文件系统创建时用创建者的身份调用，
+/// 这样创建者挂载之后能直接在根目录下写入。
+pub fn init_root(meta: &Meta, uid: u32, gid: u32, now: Timestamp) -> Result<(), FsError> {
+    meta.with(|c| {
+        c.execute(
+            "INSERT OR IGNORE INTO inodes(ino, kind, mode, uid, gid, atime, mtime, ctime, nlink, parent)
+             VALUES(1, 2, 493, ?1, ?2, ?3, ?3, ?3, 2, 1)",
+            params![uid as i64, gid as i64, now.0 as i64],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 pub struct Fs {
     pub(crate) meta: Arc<Meta>,
     pub(crate) data: Arc<DataLayer>,
@@ -263,15 +277,7 @@ impl Fs {
         data: Arc<DataLayer>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, FsError> {
-        let now = clock.now().0 as i64;
-        meta.with(|c| {
-            c.execute(
-                "INSERT OR IGNORE INTO inodes(ino, kind, mode, uid, gid, atime, mtime, ctime, nlink, parent)
-                 VALUES(1, 2, 493, 0, 0, ?1, ?1, ?1, 2, 1)",
-                params![now],
-            )?;
-            Ok(())
-        })?;
+        init_root(&meta, 0, 0, clock.now())?;
         let fs = Fs {
             meta,
             data,
@@ -348,6 +354,19 @@ impl Fs {
             nlink: node.nlink,
             length,
         })
+    }
+
+    /// 文件系统的容量：（总字节，可用字节，inode 数）。
+    pub fn statfs(&self) -> Result<(u64, u64, u64), FsError> {
+        let (total, free) = self.data.capacity();
+        let inodes: i64 =
+            self.read_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM inodes", [], |r| r.get(0))?))?;
+        Ok((total, free, inodes as u64))
+    }
+
+    /// 刷出所有未提交的数据，返回失败的个数。
+    pub fn flush_all(&self) -> usize {
+        self.data.flush_all()
     }
 
     pub fn getattr(&self, ino: Ino) -> Result<Attr, FsError> {

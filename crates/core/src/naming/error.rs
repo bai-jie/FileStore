@@ -36,6 +36,8 @@ impl FsError {
             Self::Invalid => 22,
             Self::NameTooLong => 36,
             Self::NoAttr => 61,
+            // 未刷出的数据太多，暂时不接受写入：对应“空间不足”。
+            Self::Data(DataError::BufferFull) => 28,
             Self::Data(_) | Self::Meta(_) => 5,
         }
     }
