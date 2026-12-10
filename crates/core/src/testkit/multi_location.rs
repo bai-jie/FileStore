@@ -50,6 +50,16 @@ pub struct Multi {
 impl Multi {
     /// `n` 个位置，标签 `disk` 依次为 a、a、b、b……
     pub fn new(n: usize, policy: Policy) -> Self {
+        Self::with_times(
+            n,
+            policy,
+            Duration::from_secs(600),
+            Duration::from_secs(300),
+        )
+    }
+
+    /// 指定登记的租约和回收的宽限期。
+    pub fn with_times(n: usize, policy: Policy, lease: Duration, gc_grace: Duration) -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
         meta.init_tile_size(TILE_SIZE).unwrap();
         let clock = ManualClock::new(Timestamp(1_000_000));
@@ -71,6 +81,8 @@ impl Multi {
             max_object_size: 6,
             compact_slice_threshold: usize::MAX,
             compact_garbage_ratio: 2.0,
+            lease,
+            gc_grace,
             ..Options::default()
         };
         let layer = DataLayer::new(meta.clone(), stores, Arc::new(clock.clone()), options)
@@ -519,4 +531,69 @@ fn check_does_not_call_an_object_lost_while_a_location_is_unreachable() {
         "唯一核对过的是坏的，另一份读不到，不能动记录"
     );
     assert!(r.unreachable >= 1);
+}
+
+/// 写、刷出、整理、调和、回收同时进行，策略在 1 份和 2 份之间来回切换：
+/// 每个线程始终读到自己写下的内容，最后副本分布和文件都一致。
+#[test]
+fn concurrent_writes_compaction_reconcile_and_reclaim_stay_consistent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // 租约和宽限期远长于任何一次操作；后台每圈让模拟时钟走一分钟，回收仍会有进展。
+    let hour = Duration::from_secs(3600);
+    let m = Multi::with_times(3, copies(2), hour, hour);
+    let id = m.layer.create().unwrap();
+    let done = AtomicBool::new(false);
+    let layer = &m.layer;
+    let m = &m;
+    std::thread::scope(|s| {
+        let writers: Vec<_> = (0..3u64)
+            .map(|t| {
+                s.spawn(move || {
+                    let mut last = 0u8;
+                    for round in 0..25u64 {
+                        last = (round as u8).wrapping_mul(5).wrapping_add(t as u8 + 1);
+                        let want = vec![last; 30];
+                        layer.write_at(id, t * 30, &want).unwrap();
+                        assert_eq!(layer.read_at(id, t * 30, 30).unwrap(), want);
+                        if round % 4 == 0 {
+                            layer.flush(id).unwrap();
+                            assert_eq!(layer.read_at(id, t * 30, 30).unwrap(), want);
+                        }
+                    }
+                    last
+                })
+            })
+            .collect();
+        let background = s.spawn(|| {
+            let mut n = 0;
+            while !done.load(Ordering::SeqCst) {
+                n += 1;
+                m.set_policy(copies(1 + n % 2));
+                layer.flush(id).unwrap();
+                layer.compact_blob(id, true).unwrap();
+                layer.reconcile().unwrap();
+                m.clock.advance(Duration::from_secs(60));
+                layer.reclaim().unwrap();
+            }
+        });
+        let results: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
+        done.store(true, Ordering::SeqCst);
+        let background = background.join();
+        let lasts: Vec<u8> = results.into_iter().map(|r| r.unwrap()).collect();
+        background.unwrap();
+        layer.flush(id).unwrap();
+        for (t, last) in lasts.iter().enumerate() {
+            assert_eq!(
+                layer.read_at(id, t as u64 * 30, 30).unwrap(),
+                vec![*last; 30]
+            );
+        }
+    });
+    m.set_policy(copies(2));
+    for _ in 0..3 {
+        m.layer.reconcile().unwrap();
+        m.reclaim_everything();
+    }
+    assert!(m.replicas().values().all(|l| l.len() == 2));
+    m.check_consistent().unwrap();
 }
