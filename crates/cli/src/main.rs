@@ -69,7 +69,16 @@ enum FsCommand {
     /// 设置放置策略：每个 object 存几份
     Policy {
         #[arg(long)]
-        copies: usize,
+        copies: Option<usize>,
+        /// 读缓存位置，写成 标签=值；空串表示不用读缓存
+        #[arg(long)]
+        read_cache: Option<String>,
+        /// 写缓存位置，写成 标签=值；空串表示不用写缓存
+        #[arg(long)]
+        write_cache: Option<String>,
+        /// 缓存副本的有效期（秒，从最后一次读取起算）
+        #[arg(long)]
+        cache_ttl: Option<u64>,
         /// 分散条件：标签取值相同的存储位置至多放一份，例如 disk
         #[arg(long)]
         spread: Option<String>,
@@ -335,9 +344,24 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 locations::set_intent(&meta, &name, i).map_err(|e| e.to_string())?;
             }
         }
-        Command::Fs(FsCommand::Policy { copies, spread }) => {
+        Command::Fs(FsCommand::Policy {
+            copies,
+            read_cache,
+            write_cache,
+            cache_ttl,
+            spread,
+        }) => {
             let meta = open_meta(&cli.db, true)?;
-            policy_store::set(&meta, copies, spread.as_deref()).map_err(|e| e.to_string())?;
+            if let Some(copies) = copies {
+                policy_store::set(&meta, copies, spread.as_deref()).map_err(|e| e.to_string())?;
+            }
+            policy_store::set_cache(
+                &meta,
+                read_cache.as_deref(),
+                write_cache.as_deref(),
+                cache_ttl,
+            )
+            .map_err(|e| e.to_string())?;
         }
         Command::Mount {
             mountpoint,

@@ -10,8 +10,8 @@ use crate::clock::{ManualClock, Timestamp};
 use crate::data::{BlobId, DataError, DataLayer, Options};
 use crate::meta::Meta;
 use crate::placement::{
-    Intent, LocationInfo, Locations, Observed, Policy, PolicyProvider, Requirement, Selector,
-    WriteAck,
+    CacheSpec, Intent, LocationInfo, Locations, Observed, Policy, PolicyProvider, Requirement,
+    Selector, WriteAck,
 };
 use crate::storage::memory::{Control, MemoryStore, Op};
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
@@ -178,6 +178,8 @@ fn copies(n: usize) -> Policy {
     Policy {
         durable: vec![Requirement::n_of(n, Selector::any())],
         write_ack: WriteAck::All,
+        read_cache: None,
+        write_cache: None,
     }
 }
 
@@ -306,6 +308,8 @@ fn spread_requirement_puts_replicas_on_different_disks() {
     let p = Policy {
         durable: vec![Requirement::n_of(2, Selector::any()).spread_over("disk")],
         write_ack: WriteAck::All,
+        read_cache: None,
+        write_cache: None,
     };
     let m = Multi::new(4, p);
     let id = m.layer.create().unwrap();
@@ -598,4 +602,100 @@ fn concurrent_writes_compaction_reconcile_and_reclaim_stay_consistent() {
     }
     assert!(m.replicas().values().all(|l| l.len() == 2));
     m.check_consistent().unwrap();
+}
+
+fn cached(read: bool, write: bool) -> Policy {
+    let spec = CacheSpec {
+        requirement: Requirement::n_of(1, Selector::tag("disk", "a")),
+        ttl: Duration::from_secs(100),
+    };
+    Policy {
+        durable: vec![Requirement::n_of(1, Selector::tag("disk", "b"))],
+        write_ack: if write {
+            WriteAck::CacheDone
+        } else {
+            WriteAck::All
+        },
+        read_cache: read.then(|| spec.clone()),
+        write_cache: write.then_some(spec),
+    }
+}
+
+fn on_disk(m: &Multi, disk: &str) -> usize {
+    let want: Vec<LocationId> = if disk == "a" {
+        vec![lid(0), lid(1)]
+    } else {
+        vec![lid(2), lid(3)]
+    };
+    m.replicas()
+        .values()
+        .flat_map(|s| s.iter())
+        .filter(|l| want.contains(l))
+        .count()
+}
+
+#[test]
+fn reading_builds_a_cache_replica_that_survives_the_durable_one_going_offline_and_then_expires() {
+    let m = Multi::new(4, cached(true, false));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"hello world").unwrap();
+    m.layer.flush(id).unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (0, 2));
+    // 读一次：排队，建缓存副本。
+    assert_eq!(m.layer.read_at(id, 0, 11).unwrap(), b"hello world");
+    assert!(m.layer.run_cache_jobs(10) > 0);
+    assert_eq!(on_disk(&m, "a"), 2);
+    // 调和不会把缓存副本当多余的删掉，也不会因为它而少建持久副本。
+    m.layer.reconcile().unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (2, 2));
+    // 持久位置离线，缓存副本还能读。
+    m.set_offline(2, true);
+    m.set_offline(3, true);
+    assert_eq!(m.layer.read_at(id, 0, 11).unwrap(), b"hello world");
+    m.set_offline(2, false);
+    m.set_offline(3, false);
+    // 没到期不淘汰；读取续期；到期且没人读才淘汰。
+    m.clock.advance(Duration::from_secs(60));
+    assert_eq!(m.layer.read_at(id, 0, 11).unwrap(), b"hello world");
+    m.layer.flush_touches();
+    m.clock.advance(Duration::from_secs(60));
+    assert_eq!(m.layer.evict_expired().unwrap(), 0, "读过之后续期了");
+    m.clock.advance(Duration::from_secs(200));
+    assert_eq!(m.layer.evict_expired().unwrap(), 2);
+    m.clock.advance(Duration::from_secs(600));
+    m.layer.reclaim().unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (0, 2));
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 11).unwrap(), b"hello world");
+}
+
+#[test]
+fn write_cache_acknowledges_early_is_never_evicted_until_durable_copies_exist() {
+    let m = Multi::new(4, cached(false, true));
+    let id = m.layer.create().unwrap();
+    m.layer.write_at(id, 0, b"abcdefghijkl").unwrap();
+    // 持久位置全部离线时写入也成功：数据先落在缓存位置。
+    m.set_offline(2, true);
+    m.set_offline(3, true);
+    m.layer.flush(id).unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (2, 0));
+    assert_eq!(m.layer.cache_only_objects().unwrap().len(), 2);
+    assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
+    // 过期了也不能淘汰：这是数据的唯一副本。
+    m.clock.advance(Duration::from_secs(1000));
+    assert_eq!(m.layer.evict_expired().unwrap(), 0);
+    m.layer.reconcile().unwrap();
+    assert_eq!(on_disk(&m, "b"), 0, "持久位置仍然离线");
+    // 持久位置回来后调和补上持久副本，之后缓存副本才可以淘汰。
+    m.set_offline(2, false);
+    m.set_offline(3, false);
+    m.layer.reconcile().unwrap();
+    assert_eq!(on_disk(&m, "b"), 2);
+    assert!(m.layer.cache_only_objects().unwrap().is_empty());
+    assert_eq!(m.layer.evict_expired().unwrap(), 2);
+    m.clock.advance(Duration::from_secs(600));
+    m.layer.reclaim().unwrap();
+    assert_eq!((on_disk(&m, "a"), on_disk(&m, "b")), (0, 2));
+    m.check_consistent().unwrap();
+    assert_eq!(m.layer.read_at(id, 0, 12).unwrap(), b"abcdefghijkl");
 }

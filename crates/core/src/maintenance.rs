@@ -38,6 +38,8 @@ pub enum Event {
     ViewChanged,
     Reconciled(crate::data::ReconcileReport),
     Reclaimed(usize),
+    /// 淘汰了这么多份过期的缓存副本。
+    Evicted(usize),
     Failed(String),
 }
 
@@ -74,6 +76,7 @@ impl Maintainer {
             let mut last_sig = signature(view.as_ref());
             let mut last_reconcile = Instant::now();
             let mut last_reclaim = Instant::now();
+            let mut last_evict = Instant::now();
             loop {
                 {
                     let (lock, cv) = &*stop2;
@@ -102,6 +105,17 @@ impl Maintainer {
                     match layer.reconcile() {
                         Ok(r) => on_event(Event::Reconciled(r)),
                         Err(e) => on_event(Event::Failed(format!("调和：{e}"))),
+                    }
+                }
+                // 读缓存：建排队的缓存副本、给读过的缓存副本续期、淘汰过期的。
+                layer.run_cache_jobs(16);
+                layer.flush_touches();
+                if last_evict.elapsed() >= opts.reclaim_every {
+                    last_evict = Instant::now();
+                    match layer.evict_expired() {
+                        Ok(n) if n > 0 => on_event(Event::Evicted(n)),
+                        Ok(_) => {}
+                        Err(e) => on_event(Event::Failed(format!("淘汰缓存：{e}"))),
                     }
                 }
                 if last_reclaim.elapsed() >= opts.reclaim_every {
@@ -208,6 +222,8 @@ mod tests {
         let policy = Arc::new(Mutex::new(Policy {
             durable: vec![Requirement::n_of(copies, Selector::any())],
             write_ack: WriteAck::All,
+            read_cache: None,
+            write_cache: None,
         }));
         struct P(Arc<Mutex<Policy>>);
         impl crate::placement::PolicyProvider for P {

@@ -4,6 +4,7 @@
 //! 读时解析 slice 遮蔽、截断、删除，以及最小的回收。没有整理、副本调和、缓存，
 //! 写入固定选第一个可用的存储位置。
 
+mod cache;
 mod check;
 mod compact;
 mod error;
@@ -133,6 +134,10 @@ pub struct DataLayer {
     /// 所有 blob 里未提交的数据总字节数；减少时通知等待的写入者。
     dirty_total: Mutex<u64>,
     dirty_drained: std::sync::Condvar,
+    /// 最近从缓存副本读取的时间，批量写进元数据库续期。
+    touches: Mutex<HashMap<(ObjectId, LocationId), crate::clock::Timestamp>>,
+    /// 等待建读缓存的 object（有上限，去重）。
+    cache_jobs: Mutex<cache::Jobs>,
     /// 测试挂钩：整理写完新 object、提交之前调用，用来制造并发的改动。
     #[cfg(test)]
     pub(crate) after_compact_upload: Mutex<Option<TestHook>>,
@@ -171,6 +176,8 @@ impl DataLayer {
             blobs: Mutex::default(),
             dirty_total: Mutex::new(0),
             dirty_drained: std::sync::Condvar::new(),
+            touches: Mutex::default(),
+            cache_jobs: Mutex::default(),
             #[cfg(test)]
             after_compact_upload: Mutex::new(None),
         })
@@ -432,6 +439,8 @@ impl DataLayer {
             let dst = (seg.start - offset) as usize;
             out[dst..dst + seg.len as usize].copy_from_slice(&data[from..to]);
         }
+        // 读到的 object 如果在读缓存要求的位置上还没有副本，排队建缓存（不阻塞这次读）。
+        self.queue_read_cache(id, &slices);
         // 刷出中缓冲在下，脏缓冲在上。
         if let Some(f) = flushing {
             f.overlay(offset, &mut out);
@@ -732,14 +741,33 @@ impl DataLayer {
     /// 已经写下的 object 由登记兜底回收，不会悄悄降低持久性。
     fn upload(&self, blob: BlobId, blob_offset: u64, data: &[u8]) -> Result<Uploaded, DataError> {
         let policy = self.policy.policy_of(blob);
-        let targets = plan(&policy, &self.view(), &[]).add;
+        // 写缓存：先写到写缓存要求指定的位置，这些副本是带有效期的缓存副本，
+        // 持久副本之后由调和器补齐。
+        let write_cache = match (&policy.write_ack, &policy.write_cache) {
+            (WriteAck::CacheDone, Some(spec)) => Some(spec.clone()),
+            _ => None,
+        };
+        let (targets, want, expire_at) = if let Some(spec) = write_cache {
+            let only = Policy {
+                durable: vec![spec.requirement.clone()],
+                write_ack: WriteAck::All,
+                read_cache: None,
+                write_cache: None,
+            };
+            let targets = plan(&only, &self.view(), &[]).add;
+            let n = targets.len();
+            (targets, n, Some(ts(self.clock.now().plus(spec.ttl))))
+        } else {
+            let targets = plan(&policy, &self.view(), &[]).add;
+            let want = match policy.write_ack {
+                WriteAck::All | WriteAck::CacheDone => targets.len(),
+                WriteAck::AtLeast(k) => k.clamp(1, targets.len().max(1)),
+            };
+            (targets, want, None)
+        };
         if targets.is_empty() {
             return Err(DataError::NoLocation);
         }
-        let want = match policy.write_ack {
-            WriteAck::All => targets.len(),
-            WriteAck::AtLeast(k) => k.clamp(1, targets.len()),
-        };
         let object_id = ObjectId(random16());
         let mut done = Vec::new();
         let mut last = DataError::NoLocation;
@@ -768,6 +796,7 @@ impl DataLayer {
             object_id,
             locations: done,
             checksum: crc32fast::hash(data),
+            expire_at,
         })
     }
 
@@ -835,7 +864,7 @@ impl DataLayer {
         object_id: ObjectId,
         stored_size: u64,
         checksum: u32,
-        mut candidates: Vec<LocationId>,
+        mut candidates: Vec<Replica>,
     ) -> Result<Vec<u8>, DataError> {
         let mut tried: BTreeSet<LocationId> = BTreeSet::new();
         let mut corrupt = false;
@@ -847,16 +876,23 @@ impl DataLayer {
                 .filter(|l| l.available())
                 .map(|l| l.id)
                 .collect();
-            candidates.sort_by_key(|l| !online.contains(l));
-            for loc in &candidates {
-                if !tried.insert(*loc) {
+            // 在线的优先，其次缓存副本（读缓存副本比持久副本便宜）。
+            candidates.sort_by_key(|r| (!online.contains(&r.loc), !r.cache));
+            for r in &candidates {
+                if !tried.insert(r.loc) {
                     continue;
                 }
-                let Some(store) = self.store(*loc) else {
+                let Some(store) = self.store(r.loc) else {
                     continue;
                 };
                 if let Ok(data) = store.get(object_id) {
                     if data.len() as u64 == stored_size && crc32fast::hash(&data) == checksum {
+                        if r.cache {
+                            self.touches
+                                .lock()
+                                .unwrap()
+                                .insert((object_id, r.loc), self.clock.now());
+                        }
                         return Ok(data);
                     }
                     corrupt = true;
@@ -892,9 +928,11 @@ struct Uploaded {
     object_id: ObjectId,
     locations: Vec<LocationId>,
     checksum: u32,
+    /// 这些副本是带有效期的缓存副本（写缓存）；`None` 表示持久副本。
+    expire_at: Option<i64>,
 }
 
-struct SliceRow {
+pub(crate) struct SliceRow {
     blob_offset: u64,
     length: u64,
     object_offset: u64,
@@ -904,7 +942,7 @@ struct SliceRow {
     stored_size: u64,
     /// 取 slice 列表的同一时刻记下的副本位置。读者之后用它读 object，不再查询副本表：
     /// object 被整理替换之后副本记录会立刻删除，但物理文件在宽限期内仍然在。
-    locations: Vec<LocationId>,
+    locations: Vec<Replica>,
 }
 
 impl SliceRow {
@@ -936,8 +974,8 @@ fn commit_object(tx: &Transaction<'_>, u: &Uploaded) -> Result<(), DataError> {
     )?;
     for loc in &u.locations {
         tx.execute(
-            "INSERT INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, NULL)",
-            params![u.object_id.0.as_slice(), loc.0.as_slice()],
+            "INSERT INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
+            params![u.object_id.0.as_slice(), loc.0.as_slice(), u.expire_at],
         )?;
     }
     Ok(())
@@ -1029,15 +1067,28 @@ fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<Slic
     Ok(out)
 }
 
+/// 一份副本：所在位置，以及它现在是不是带有效期的缓存副本。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Replica {
+    pub loc: LocationId,
+    pub cache: bool,
+}
+
 fn replica_locations(
     c: &rusqlite::Connection,
     object: ObjectId,
-) -> Result<Vec<LocationId>, DataError> {
-    let mut stmt = c.prepare("SELECT location_id FROM replicas WHERE object_id=?1")?;
-    let rows = stmt.query_map(params![object.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+) -> Result<Vec<Replica>, DataError> {
+    let mut stmt = c.prepare("SELECT location_id, expire_at FROM replicas WHERE object_id=?1")?;
+    let rows = stmt.query_map(params![object.0.as_slice()], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<i64>>(1)?))
+    })?;
     let mut v = Vec::new();
     for row in rows {
-        v.push(LocationId(to16(row?)?));
+        let (loc, exp) = row?;
+        v.push(Replica {
+            loc: LocationId(to16(loc)?),
+            cache: exp.is_some(),
+        });
     }
     Ok(v)
 }

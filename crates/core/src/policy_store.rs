@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::data::{BlobId, DataError};
 use crate::meta::Meta;
-use crate::placement::{Policy, PolicyProvider, Requirement, Selector, WriteAck};
+use crate::placement::{CacheSpec, Policy, PolicyProvider, Requirement, Selector, WriteAck};
 
 pub struct StoredPolicy(pub Arc<Meta>);
 
@@ -29,9 +29,65 @@ pub fn get(meta: &Meta) -> Result<Policy, DataError> {
     let spread = get_param(meta, "policy.spread")?.filter(|s| !s.is_empty());
     let mut req = Requirement::n_of(copies, Selector::any());
     req.spread = spread;
+    let ttl = std::time::Duration::from_secs(
+        get_param(meta, "policy.cache_ttl")?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(7 * 24 * 3600),
+    );
+    let cache = |key: &str| -> Result<Option<CacheSpec>, DataError> {
+        Ok(get_param(meta, key)?
+            .and_then(|s| {
+                s.split_once('=')
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+            })
+            .map(|(k, v)| CacheSpec {
+                requirement: Requirement::n_of(1, Selector::tag(&k, &v)),
+                ttl,
+            }))
+    };
+    let write_cache = cache("policy.write_cache")?;
     Ok(Policy {
         durable: vec![req],
-        write_ack: WriteAck::All,
+        write_ack: if write_cache.is_some() {
+            WriteAck::CacheDone
+        } else {
+            WriteAck::All
+        },
+        read_cache: cache("policy.read_cache")?,
+        write_cache,
+    })
+}
+
+/// 设置缓存：`read` / `write` 是 `标签=值`，选出缓存位置（空串表示不用）；`ttl_secs` 是缓存副本的有效期。
+pub fn set_cache(
+    meta: &Meta,
+    read: Option<&str>,
+    write: Option<&str>,
+    ttl_secs: Option<u64>,
+) -> Result<(), DataError> {
+    for v in [read, write].into_iter().flatten() {
+        if !v.is_empty() && !v.contains('=') {
+            return Err(DataError::Meta("缓存位置要写成 标签=值".into()));
+        }
+    }
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        for (k, v) in [("policy.read_cache", read), ("policy.write_cache", write)] {
+            if let Some(v) = v {
+                tx.execute(
+                    "INSERT OR REPLACE INTO params(key, value) VALUES(?1, ?2)",
+                    params![k, v],
+                )?;
+            }
+        }
+        if let Some(t) = ttl_secs {
+            tx.execute(
+                "INSERT OR REPLACE INTO params(key, value) VALUES('policy.cache_ttl', ?1)",
+                params![t.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     })
 }
 
@@ -76,5 +132,13 @@ mod tests {
         set(&meta, 2, None).unwrap();
         assert_eq!(get(&meta).unwrap().durable[0].spread, None);
         assert!(set(&meta, 0, None).is_err());
+        set_cache(&meta, Some("tier=ssd"), Some("tier=ssd"), Some(60)).unwrap();
+        let p = get(&meta).unwrap();
+        assert_eq!(p.write_ack, WriteAck::CacheDone);
+        assert_eq!(p.read_cache.unwrap().ttl.as_secs(), 60);
+        set_cache(&meta, Some(""), Some(""), None).unwrap();
+        let p = get(&meta).unwrap();
+        assert!(p.read_cache.is_none() && p.write_cache.is_none() && p.write_ack == WriteAck::All);
+        assert!(set_cache(&meta, Some("bad"), None, None).is_err());
     }
 }

@@ -82,13 +82,27 @@ pub enum WriteAck {
     All,
     /// 持久副本达到这么多份就回报，其余由调和器补齐。
     AtLeast(usize),
+    /// 写缓存要求的副本写好就回报，持久副本之后由调和器补齐。
+    /// 此时还没有持久副本，有持久性窗口；需要策略里有写缓存要求，否则按 `All` 处理。
+    CacheDone,
 }
 
-/// 策略是一个值：预期位置（一组要求）和写策略。读缓存、写缓存等以后再加。
+/// 缓存要求：希望在哪些存储位置各留一份缓存副本，以及有效期（从最后一次被读取起算）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheSpec {
+    pub requirement: Requirement,
+    pub ttl: std::time::Duration,
+}
+
+/// 策略是一个值：预期位置（一组要求）、读缓存、写缓存和写策略。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub durable: Vec<Requirement>,
     pub write_ack: WriteAck,
+    /// 读到没有缓存副本的 object 时，按它在这些位置建缓存副本。
+    pub read_cache: Option<CacheSpec>,
+    /// 新写入的 object 先写到这些位置（`write_ack` 为 `CacheDone` 时写完就回报）。
+    pub write_cache: Option<CacheSpec>,
 }
 
 impl Policy {
@@ -97,6 +111,8 @@ impl Policy {
         Self {
             durable: vec![Requirement::n_of(1, Selector::any())],
             write_ack: WriteAck::All,
+            read_cache: None,
+            write_cache: None,
         }
     }
 }
@@ -468,6 +484,8 @@ mod tests {
         Policy {
             durable: reqs,
             write_ack: WriteAck::All,
+            read_cache: None,
+            write_cache: None,
         }
     }
 
@@ -788,7 +806,7 @@ mod tests {
                 .map(|(_, l)| l.id)
                 .collect();
             let existing_vec: Vec<_> = existing.iter().copied().collect();
-            let p = plan(&Policy { durable: reqs.clone(), write_ack: WriteAck::All }, &locs, &existing_vec);
+            let p = plan(&Policy { durable: reqs.clone(), write_ack: WriteAck::All, read_cache: None, write_cache: None }, &locs, &existing_vec);
 
             // 规划结果自己的分配必须合法。
             let mut assignment = vec![None; locs.len()];
@@ -828,7 +846,7 @@ mod tests {
             // 与顺序无关：把要求反过来，份数和费用不变。
             let mut reversed = reqs.clone();
             reversed.reverse();
-            let q = plan(&Policy { durable: reversed.clone(), write_ack: WriteAck::All }, &locs, &existing_vec);
+            let q = plan(&Policy { durable: reversed.clone(), write_ack: WriteAck::All, read_cache: None, write_cache: None }, &locs, &existing_vec);
             let mut assignment2 = vec![None; locs.len()];
             for (ri, ids) in q.assigned.iter().enumerate() {
                 for id in ids {

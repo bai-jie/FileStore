@@ -69,14 +69,27 @@ impl DataLayer {
         };
         let blob = BlobId(to16(blob)?);
         let checksum = checksum as u32;
-        let existing = self.meta.with(|c| super::replica_locations(c, object))?;
+        let replicas = self.meta.with(|c| super::replica_locations(c, object))?;
+        // 持久要求只看持久副本；缓存副本由有效期管理，不算数也不当多余的删。
+        let existing: Vec<LocationId> = replicas
+            .iter()
+            .filter(|r| !r.cache)
+            .map(|r| r.loc)
+            .collect();
         let policy = self.policy.policy_of(blob);
         let view = self.view();
         let p = plan(&policy, &view, &existing);
 
         let mut all_added = true;
         for loc in &p.add {
-            match self.copy_replica(object, stored_size as u64, checksum, &existing, *loc) {
+            // 目标位置上已有缓存副本：直接转成持久副本，不用再复制。
+            if replicas.iter().any(|r| r.cache && r.loc == *loc) {
+                if self.promote_replica(object, *loc)? {
+                    report.copied += 1;
+                }
+                continue;
+            }
+            match self.copy_replica(object, stored_size as u64, checksum, &replicas, *loc, None) {
                 Ok(true) => report.copied += 1,
                 Ok(false) => {}
                 Err(_) => all_added = false,
@@ -97,14 +110,26 @@ impl DataLayer {
         Ok(report)
     }
 
-    /// 把 object 复制到 `target`。返回 false 表示 object 已不存在，没有复制。
-    fn copy_replica(
+    /// 把缓存副本转成持久副本（去掉有效期）。
+    fn promote_replica(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
+        self.meta.with(|c| {
+            Ok(c.execute(
+                "UPDATE replicas SET expire_at=NULL WHERE object_id=?1 AND location_id=?2",
+                params![object.0.as_slice(), loc.0.as_slice()],
+            )? > 0)
+        })
+    }
+
+    /// 把 object 复制到 `target`，`expire_at` 为 `Some` 时是缓存副本。
+    /// 返回 false 表示 object 已不存在，没有复制。
+    pub(crate) fn copy_replica(
         &self,
         object: ObjectId,
         stored_size: u64,
         checksum: u32,
-        sources: &[LocationId],
+        sources: &[super::Replica],
         target: LocationId,
+        expire_at: Option<i64>,
     ) -> Result<bool, DataError> {
         let data = self.fetch_replica(object, stored_size, checksum, sources.to_vec())?;
         let store = self.store(target).ok_or(DataError::NoLocation)?;
@@ -158,8 +183,8 @@ impl DataLayer {
                 return Err(DataError::RegistrationLost);
             }
             tx.execute(
-                "INSERT OR IGNORE INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, NULL)",
-                params![object.0.as_slice(), target.0.as_slice()],
+                "INSERT OR IGNORE INTO replicas(object_id, location_id, expire_at) VALUES(?1, ?2, ?3)",
+                params![object.0.as_slice(), target.0.as_slice(), expire_at],
             )?;
             tx.commit()?;
             Ok(true)
