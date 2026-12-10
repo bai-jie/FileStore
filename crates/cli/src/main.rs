@@ -74,6 +74,10 @@ enum FsCommand {
     },
     /// 查看文件系统信息
     Info,
+    /// 把元数据库的一致快照备份到一个新文件（可以在使用中进行）
+    Backup { dest: PathBuf },
+    /// 从备份恢复：校验备份后写成 --db 指定的新元数据库（该路径不能已存在）
+    Restore { source: PathBuf },
     /// 设置放置策略：每个 object 存几份
     Policy {
         #[arg(long)]
@@ -426,6 +430,24 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     .ok_or("意图只能是 enabled、read-only、offline、draining")?;
                 locations::set_intent(&meta, &name, i).map_err(|e| e.to_string())?;
             }
+        }
+        Command::Fs(FsCommand::Backup { dest }) => {
+            let meta = open_meta(&cli.db, true)?;
+            meta.backup_to(&dest).map_err(|e| e.to_string())?;
+            println!("已备份到 {}", dest.display());
+        }
+        Command::Fs(FsCommand::Restore { source }) => {
+            let target = cli
+                .db
+                .as_ref()
+                .ok_or("请用 --db 指定要恢复成的元数据库路径")?;
+            if target.exists() {
+                return Err(format!("{} 已存在，不覆盖", target.display()));
+            }
+            Meta::verify(&source).map_err(|e| format!("{}：{e}", source.display()))?;
+            let src = Meta::open(&source).map_err(|e| e.to_string())?;
+            src.backup_to(target).map_err(|e| e.to_string())?;
+            println!("已从 {} 恢复到 {}", source.display(), target.display());
         }
         Command::Fs(FsCommand::Policy {
             copies,

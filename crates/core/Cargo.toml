@@ -7,7 +7,7 @@ publish.workspace = true
 [dependencies]
 crc32fast = "1.5.6"
 getrandom = "0.4.4"
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 
 [dev-dependencies]

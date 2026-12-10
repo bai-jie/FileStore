@@ -121,6 +121,55 @@ impl Meta {
         })
     }
 
+    /// 把元数据库的一致快照写到 `dest`（不能已存在）。可以在使用中进行：
+    /// 备份期间其他操作会等待，备份完成的文件是一个完整可用的数据库。
+    pub fn backup_to(&self, dest: &Path) -> Result<(), DataError> {
+        if dest.exists() {
+            return Err(DataError::Meta(format!(
+                "{} 已存在，不覆盖",
+                dest.display()
+            )));
+        }
+        let result = self.with(|c| {
+            let mut out = Connection::open(dest)?;
+            {
+                let b = rusqlite::backup::Backup::new(c, &mut out)?;
+                b.run_to_completion(256, std::time::Duration::from_millis(0), None)?;
+            }
+            let check: String = out.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            if check != "ok" {
+                return Err(DataError::Meta(format!("备份没有通过完整性检查：{check}")));
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(dest);
+        }
+        result
+    }
+
+    /// 检查 `path` 是不是一个完整的元数据库：能打开、通过完整性检查、已经创建过文件系统。
+    pub fn verify(path: &Path) -> Result<(), DataError> {
+        let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let check: String = c
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(|e| DataError::Meta(format!("不是有效的元数据库：{e}")))?;
+        if check != "ok" {
+            return Err(DataError::Meta(format!("完整性检查失败：{check}")));
+        }
+        let has: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM params WHERE key='tile_size'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| DataError::Meta(format!("不是文件系统的元数据库：{e}")))?;
+        if has == 0 {
+            return Err(DataError::Meta("还没有创建过文件系统".into()));
+        }
+        Ok(())
+    }
+
     /// 在连接上执行一段操作。需要事务的由调用方自己开。
     pub fn with<T>(
         &self,

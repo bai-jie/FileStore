@@ -277,3 +277,57 @@ fn files_and_directories_by_path() {
     let bad = run(&db, &["cat", "/nope"], None);
     assert!(!bad.status.success());
 }
+
+#[test]
+fn backup_and_restore_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    ok(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+        None,
+    );
+    ok(&db, &["put", "/a.txt"], Some(b"hello backup"));
+
+    let bak = dir.path().join("fs.bak");
+    ok(&db, &["fs", "backup", bak.to_str().unwrap()], None);
+    // 不覆盖已有的备份。
+    assert!(
+        !run(&db, &["fs", "backup", bak.to_str().unwrap()], None)
+            .status
+            .success()
+    );
+    // 备份之后的改动不在备份里。
+    ok(&db, &["put", "/b.txt"], Some(b"later"));
+
+    let restored = dir.path().join("restored.db");
+    ok(&restored, &["fs", "restore", bak.to_str().unwrap()], None);
+    assert_eq!(ok(&restored, &["cat", "/a.txt"], None), "hello backup");
+    assert!(!run(&restored, &["cat", "/b.txt"], None).status.success());
+    // 目标已存在时拒绝恢复；不是元数据库的文件拒绝恢复。
+    assert!(
+        !run(&restored, &["fs", "restore", bak.to_str().unwrap()], None)
+            .status
+            .success()
+    );
+    let junk = dir.path().join("junk");
+    std::fs::write(&junk, b"not a database at all, just text").unwrap();
+    let other = dir.path().join("other.db");
+    assert!(
+        !run(&other, &["fs", "restore", junk.to_str().unwrap()], None)
+            .status
+            .success()
+    );
+    assert!(!other.exists());
+}
