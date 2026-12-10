@@ -111,7 +111,7 @@ pub fn add(
             Ok(None) => {}
             Ok(Some(_)) => {
                 return Err(ControlError(
-                    "这个位置已有身份标记，已被某个文件系统使用，拒绝添加".into(),
+                    "这个存储位置已有身份标记，已被某个文件系统使用，拒绝添加".into(),
                 ));
             }
             Err(e) => return Err(ControlError(format!("无法读取身份标记：{e}"))),
@@ -167,15 +167,16 @@ pub fn list(meta: &Meta) -> Result<Vec<LocationRecord>, ControlError> {
         .map(|(id, name, driver, config, tags, intent)| {
             let id: [u8; 16] = id
                 .try_into()
-                .map_err(|_| ControlError("位置 id 长度不对".into()))?;
+                .map_err(|_| ControlError("存储位置 id 长度不对".into()))?;
             Ok(LocationRecord {
                 id: LocationId(id),
                 name: name.clone(),
                 driver,
                 config: decode(&config),
                 tags: decode_tags(&tags),
-                intent: parse_intent(&intent)
-                    .ok_or_else(|| ControlError(format!("位置 {name} 的意图无法识别：{intent}")))?,
+                intent: parse_intent(&intent).ok_or_else(|| {
+                    ControlError(format!("存储位置 {name} 的意图无法识别：{intent}"))
+                })?,
             })
         })
         .collect()
@@ -212,7 +213,7 @@ fn find_by_name(meta: &Meta, name: &str) -> Result<LocationId, ControlError> {
         .into_iter()
         .find(|r| r.name == name)
         .map(|r| r.id)
-        .ok_or_else(|| ControlError(format!("没有名为 {name} 的位置")))
+        .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))
 }
 
 /// 整体替换一个位置的标签。

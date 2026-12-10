@@ -58,7 +58,7 @@ enum FsCommand {
     Policy {
         #[arg(long)]
         copies: usize,
-        /// 分散条件：标签取值相同的位置至多放一份，例如 disk
+        /// 分散条件：标签取值相同的存储位置至多放一份，例如 disk
         #[arg(long)]
         spread: Option<String>,
     },
@@ -289,7 +289,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 r.repaired
             );
             for (o, l) in r.missing.iter().chain(r.corrupt.iter()) {
-                println!("  有问题的副本：object {o} 位置 {l}");
+                println!("  有问题的副本：object {o} 存储位置 {l}");
             }
             for o in &r.lost {
                 println!("  已丢失：object {o}");
