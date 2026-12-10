@@ -4,6 +4,8 @@
 
 - 总览
   - [layering.md](layering.md) — 三层划分与层间接口
+- 接口层
+  - （未设计）
 - 命名层
   - （未设计）
 - 数据层
@@ -11,9 +13,8 @@
   - [placement.md](placement.md) — 放置策略：副本要求、缓存、读写策略
   - [reclaim.md](reclaim.md) — 回收：待删除表、租约、gc 命令
   - [concurrency.md](concurrency.md) — 并发：blob 锁与缓冲、读的一致性
-- 位置管理（控制面）
-  - [locations.md](locations.md) — 存储位置生命周期：状态、添加、只读、下线、上线、排空、移除
 - 存储层
   - [storage-layer.md](storage-layer.md) — 驱动接口、错误分类、持久性约定、存储管理器、本地目录驱动
-- 接口层
-  - （未设计）
+- 控制面（与上面各层并列，不在数据路径上）
+  - [locations.md](locations.md) — 位置管理：存储位置生命周期：状态、添加、只读、下线、上线、排空、移除
+  - 驱动管理：目前只在 [layering.md](layering.md) 的“驱动管理”一节中描述
