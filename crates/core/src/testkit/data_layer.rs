@@ -177,8 +177,8 @@ impl Env {
                 Ok((rows, recorded))
             })
             .map_err(|e| e.to_string())?;
-        let mut tiles: std::collections::BTreeMap<(Vec<u8>, i64), (u64, Vec<Option<Vec<u8>>>)> =
-            Default::default();
+        type Painted = (u64, Vec<Option<Vec<u8>>>);
+        let mut tiles: std::collections::BTreeMap<(Vec<u8>, i64), Painted> = Default::default();
         for (blob, tile, off, len, oid, _seq) in rows {
             let entry = tiles.entry((blob, tile)).or_insert((0, vec![None; 256]));
             entry.0 += len as u64;
