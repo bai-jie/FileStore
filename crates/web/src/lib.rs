@@ -206,6 +206,36 @@ fn route(svc: &Services, req: &mut Request) -> R {
             svc.live.invalidate();
             Ok(ok())
         }
+        "/api/location/usage" => {
+            let o = locations::occupancy(&svc.meta, param(req, "name")?).map_err(fs_err)?;
+            Ok(Response::json(
+                200,
+                json::object(&[
+                    ("replicas", o.replicas.to_string()),
+                    ("only_copy", o.only_copy.to_string()),
+                    ("only_copy_bytes", o.only_copy_bytes.to_string()),
+                    ("pending_deletes", o.pending_deletes.to_string()),
+                ]),
+            ))
+        }
+        "/api/location/remove" => {
+            need_post(req)?;
+            let name = param(req, "name")?;
+            let id = locations::list(&svc.meta)
+                .map_err(fs_err)?
+                .into_iter()
+                .find(|r| r.name == name)
+                .map(|r| r.id);
+            let lost = locations::remove(&svc.meta, name, param(req, "force").is_ok())
+                .map_err(|e| (409, e.to_string()))?;
+            if let Some(id) = id {
+                svc.live.detach(&svc.layer, id);
+            }
+            Ok(Response::json(
+                200,
+                json::object(&[("lost", lost.to_string())]),
+            ))
+        }
         "/api/location/tags" => {
             need_post(req)?;
             let mut tags = Tags::new();
@@ -604,6 +634,7 @@ fn locations_json(svc: &Services) -> String {
     let mut out = Vec::new();
     for r in records {
         let health = svc.live.health_of(r.id);
+        let occ = locations::occupancy(&svc.meta, &r.name).unwrap_or_default();
         let problem = svc
             .problems
             .iter()
@@ -625,6 +656,9 @@ fn locations_json(svc: &Services) -> String {
                 health.as_ref().is_some_and(|h| h.online()).to_string(),
             ),
             ("attached", health.is_some().to_string()),
+            ("replicas", occ.replicas.to_string()),
+            ("only_copy", occ.only_copy.to_string()),
+            ("pending_deletes", occ.pending_deletes.to_string()),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
             (

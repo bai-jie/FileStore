@@ -112,6 +112,15 @@ enum LocationCommand {
     List,
     /// 接入并检查每个存储位置的状态：在线与否、空间
     Status,
+    /// 这个存储位置上还有多少副本、其中多少只有这一份（排空的进度，也是移除前的预览）
+    Usage { name: String },
+    /// 移除存储位置的记录（不动里面的文件）。默认要求已经排空
+    Remove {
+        name: String,
+        /// 即使这里还有副本也移除：只在这里有副本的数据从此读不到
+        #[arg(long)]
+        force: bool,
+    },
     /// 设置存储位置的标签（整体替换）或意图
     Set {
         name: String,
@@ -410,6 +419,23 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
             for (name, reason) in &o.attached.problems {
                 println!("{name}  没有接入：{reason}");
+            }
+        }
+        Command::Location(LocationCommand::Usage { name }) => {
+            let meta = open_meta(&cli.db, true)?;
+            let o = locations::occupancy(&meta, &name).map_err(|e| e.to_string())?;
+            println!(
+                "副本 {}，其中只有这一份的 object {}（{} 字节），等待删除的文件 {}",
+                o.replicas, o.only_copy, o.only_copy_bytes, o.pending_deletes
+            );
+        }
+        Command::Location(LocationCommand::Remove { name, force }) => {
+            let meta = open_meta(&cli.db, true)?;
+            let lost = locations::remove(&meta, &name, force).map_err(|e| e.to_string())?;
+            if lost > 0 {
+                println!("已移除 {name}；有 {lost} 个 object 只在这里有副本，它们的数据现在读不到");
+            } else {
+                println!("已移除 {name}");
             }
         }
         Command::Location(LocationCommand::Set {

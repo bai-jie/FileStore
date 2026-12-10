@@ -14,6 +14,9 @@ export interface Location {
   tags: Record<string, string>
   online: boolean
   attached: boolean
+  replicas: number
+  only_copy: number
+  pending_deletes: number
   total: number | null
   free: number | null
   error: string | null

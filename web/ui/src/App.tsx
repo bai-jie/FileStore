@@ -133,6 +133,30 @@ function Locations({ notify }: { notify: Notify }) {
     }
     reload()
   }
+  const remove = async (l: Location) => {
+    const typed = prompt(
+      `移除存储位置 ${l.name} 的记录（里面的文件不会被删除）。\n` +
+        (l.only_copy > 0
+          ? `注意：有 ${l.only_copy} 个 object 只有这里一份，移除后它们的数据读不到。\n`
+          : '') +
+        '请输入名称确认：',
+    )
+    if (typed === null) return
+    if (typed !== l.name) return notify('输入与名称不符，没有移除', true)
+    const strict = l.intent === 'enabled' || l.intent === 'read-only' || l.replicas > 0 || l.pending_deletes > 0
+    let force = false
+    if (strict) {
+      if (!confirm(`${l.name} 还在使用中或还没排空。强制移除会丢掉这里的副本记录。确定？`)) return
+      force = true
+    }
+    try {
+      const r = await post<{ lost: number }>('/api/location/remove', force ? { name: l.name, force: 1 } : { name: l.name })
+      notify(r.lost > 0 ? `已移除 ${l.name}，${r.lost} 个 object 的数据现在读不到` : `已移除 ${l.name}`, r.lost > 0)
+    } catch (e) {
+      notify((e as Error).message, true)
+    }
+    reload()
+  }
   const editTags = async (l: Location) => {
     const cur = Object.entries(l.tags)
       .map(([k, v]) => `${k}=${v}`)
@@ -154,7 +178,7 @@ function Locations({ notify }: { notify: Notify }) {
       <table>
         <thead>
           <tr>
-            {['名称', '驱动', '状态', '意图', '标签', '可用 / 总空间', '最近错误', '操作'].map((t) => (
+            {['名称', '驱动', '状态', '意图', '标签', '副本', '可用 / 总空间', '最近错误', '操作'].map((t) => (
               <th key={t}>{t}</th>
             ))}
           </tr>
@@ -176,6 +200,13 @@ function Locations({ notify }: { notify: Notify }) {
                   编辑
                 </a>
               </td>
+              <td title="只有这一份的 object 数">
+                {l.replicas}
+                {l.only_copy > 0 && <span className="warn"> （{l.only_copy} 个只有这一份）</span>}
+                {l.intent === 'draining' && l.replicas === 0 && l.pending_deletes > 0 && (
+                  <span className="muted"> 已搬空，{l.pending_deletes} 个文件等待回收</span>
+                )}
+              </td>
               <td>
                 {size(l.free)} / {size(l.total)}
                 {l.total ? (
@@ -193,6 +224,7 @@ function Locations({ notify }: { notify: Notify }) {
                       {INTENT_LABEL[i]}
                     </button>
                   ))}
+                <button className="danger" onClick={() => remove(l)}>移除</button>
               </td>
             </tr>
           ))}

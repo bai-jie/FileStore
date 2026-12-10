@@ -331,3 +331,67 @@ fn backup_and_restore_round_trip() {
     );
     assert!(!other.exists());
 }
+
+#[test]
+fn draining_moves_data_off_a_location_and_removal_is_guarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    for d in ["d1", "d2"] {
+        std::fs::create_dir(dir.path().join(d)).unwrap();
+    }
+    let add = |n: &str| {
+        let p = format!("path={}", dir.path().join(n).display());
+        ok(
+            &db,
+            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            None,
+        );
+    };
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    add("d1");
+    ok(&db, &["put", "/a.txt"], Some(b"drain me"));
+    add("d2");
+
+    let usage = ok(&db, &["location", "usage", "d1"], None);
+    assert!(
+        usage.contains("副本 1，其中只有这一份的 object 1"),
+        "{usage}"
+    );
+    // 还在使用中：拒绝移除。
+    assert!(
+        !run(&db, &["location", "remove", "d1"], None)
+            .status
+            .success()
+    );
+
+    ok(
+        &db,
+        &["location", "set", "d1", "--intent", "draining"],
+        None,
+    );
+    // 排空前这里的数据是唯一副本：仍然拒绝。
+    let out = run(&db, &["location", "remove", "d1"], None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("先排空"));
+
+    ok(&db, &["maintain", "reconcile"], None);
+    let usage = ok(&db, &["location", "usage", "d1"], None);
+    assert!(usage.contains("副本 0"), "{usage}");
+    assert!(usage.contains("等待删除的文件 1"), "{usage}");
+    // 副本已经搬走，但物理文件要等宽限期后回收：普通移除仍然拒绝。
+    let out = run(&db, &["location", "remove", "d1"], None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("等待删除"));
+    // 强制移除不丢数据（副本在 d2 上）。
+    let msg = ok(&db, &["location", "remove", "d1", "--force"], None);
+    assert!(!msg.contains("读不到"), "{msg}");
+    assert_eq!(ok(&db, &["cat", "/a.txt"], None), "drain me");
+    let list = ok(&db, &["location", "list"], None);
+    assert!(
+        !list
+            .lines()
+            .any(|l| l.contains("  d1 ") || l.starts_with("d1")),
+        "{list}"
+    );
+    assert!(list.contains("d2"));
+}

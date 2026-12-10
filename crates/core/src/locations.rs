@@ -251,6 +251,92 @@ pub fn set_intent(meta: &Meta, name: &str, intent: Intent) -> Result<(), Control
     Ok(())
 }
 
+/// 一个存储位置上还有多少东西：排空的进度，也是移除前的预览。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Occupancy {
+    /// 这里登记的副本数。
+    pub replicas: usize,
+    /// 其中 object 在别处没有任何副本的数目：移除会丢失这些 object 的数据。
+    pub only_copy: usize,
+    /// 这些唯一副本占的字节数。
+    pub only_copy_bytes: u64,
+    /// 这里等待物理删除的文件数（已经不被引用，但还没回收）。
+    pub pending_deletes: usize,
+}
+
+pub fn occupancy(meta: &Meta, name: &str) -> Result<Occupancy, ControlError> {
+    let id = find_by_name(meta, name)?;
+    Ok(meta.with(|c| {
+        let loc = id.0.as_slice();
+        let replicas: i64 = c.query_row(
+            "SELECT COUNT(*) FROM replicas WHERE location_id=?1",
+            params![loc],
+            |r| r.get(0),
+        )?;
+        let (only, bytes): (i64, i64) = c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(o.stored_size), 0) FROM replicas r
+             JOIN objects o ON o.object_id = r.object_id
+             WHERE r.location_id=?1
+               AND NOT EXISTS (SELECT 1 FROM replicas x WHERE x.object_id = r.object_id AND x.location_id <> ?1)",
+            params![loc],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let pending: i64 = c.query_row(
+            "SELECT COUNT(*) FROM gc_queue WHERE location_id=?1",
+            params![loc],
+            |r| r.get(0),
+        )?;
+        Ok(Occupancy {
+            replicas: replicas as usize,
+            only_copy: only as usize,
+            only_copy_bytes: bytes as u64,
+            pending_deletes: pending as usize,
+        })
+    })?)
+}
+
+/// 移除一个存储位置的记录（不动里面的文件）。
+///
+/// 默认只在它已经空了（没有副本、没有待删除的文件）、并且意图不是启用或只读
+/// （还可能有新的写入）时才允许。`force` 时丢掉这里的副本记录和待删除记录：
+/// 只在这里有副本的 object 从此读不到，返回丢失的 object 数。
+pub fn remove(meta: &Meta, name: &str, force: bool) -> Result<usize, ControlError> {
+    let rec = list(meta)?
+        .into_iter()
+        .find(|r| r.name == name)
+        .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))?;
+    let occ = occupancy(meta, name)?;
+    if !force {
+        if matches!(rec.intent, Intent::Enabled | Intent::ReadOnly) {
+            return Err(ControlError(
+                "这个存储位置还在使用中：先设为排空（draining）或离线（offline）".into(),
+            ));
+        }
+        if occ.replicas > 0 {
+            return Err(ControlError(format!(
+                "这里还有 {} 份副本（其中 {} 个 object 只有这一份），先排空",
+                occ.replicas, occ.only_copy
+            )));
+        }
+        if occ.pending_deletes > 0 {
+            return Err(ControlError(format!(
+                "这里还有 {} 个文件等待删除，等回收完成再移除",
+                occ.pending_deletes
+            )));
+        }
+    }
+    meta.with(|c| {
+        let tx = c.transaction()?;
+        let loc = rec.id.0.as_slice();
+        tx.execute("DELETE FROM replicas WHERE location_id=?1", params![loc])?;
+        tx.execute("DELETE FROM gc_queue WHERE location_id=?1", params![loc])?;
+        tx.execute("DELETE FROM locations WHERE location_id=?1", params![loc])?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(occ.only_copy)
+}
+
 /// 位置视图：记录里的标签和意图，加上这次启动的接入结果（接入成功算在线）。
 pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, ControlError> {
     Ok(list(meta)?
@@ -335,6 +421,13 @@ impl LiveLocations {
     }
 
     /// 让下次取视图时重新读记录（改了标签或意图之后）。
+    /// 不再使用一个存储位置（它的记录已经移除）。
+    pub fn detach(&self, layer: &crate::data::DataLayer, id: LocationId) {
+        layer.detach(id);
+        self.managed.write().unwrap().retain(|(i, _)| *i != id);
+        self.invalidate();
+    }
+
     pub fn invalidate(&self) {
         *self.cache.lock().unwrap() = None;
     }

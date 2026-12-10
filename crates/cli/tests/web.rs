@@ -222,6 +222,26 @@ fn browse_upload_download_delete_and_guard_rails() {
         pol.contains("\"copies\":2") && pol.contains("\"write_cache\":\"tier=ssd\""),
         "{pol}"
     );
+    // 空的、已排空的位置可以直接移除；使用中的需要 force。
+    let (c, _) = http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"");
+    assert_eq!(c, 409);
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/location/intent?name=d2&intent=draining",
+            &[X],
+            b""
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        http(&addr, "POST", "/api/location/remove?name=d2", &[X], b"").0,
+        200
+    );
+    let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
+    assert!(!String::from_utf8(loc).unwrap().contains("\"name\":\"d2\""));
     assert_eq!(
         http(&addr, "POST", "/api/policy?copies=0", &[X], b"").0,
         400
