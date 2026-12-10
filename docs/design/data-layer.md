@@ -132,4 +132,3 @@ gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object
 - `tile_size`（初步想法 64MB）、`max_object_size`（初步想法 数 MB 到十几 MB）及整理阈值的默认值，需要实测。
 - 具体网盘的 object 大小与请求频率限制。
 - 是否需要为数据库类负载提供额外的存储形态。
-- 回收与记账的详细设计。
