@@ -1,0 +1,25 @@
+:root { color-scheme: light dark; --bg:#fff; --fg:#1d2430; --muted:#697386; --line:#d9dee7; --accent:#2f6fed; --bad:#c43d3d; --good:#2c8a4b; --warn:#b7791f; --card:#f6f8fb; }
+@media (prefers-color-scheme: dark) { :root { --bg:#14181f; --fg:#e4e8ef; --muted:#97a1b3; --line:#2b3340; --accent:#6c9bff; --bad:#ff7b7b; --good:#5fcf86; --warn:#e3b04b; --card:#1b212b; } }
+body { margin:0; font:14px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+header { display:flex; gap:20px; align-items:center; padding:10px 20px; border-bottom:1px solid var(--line); }
+header b { font-size:16px; }
+nav a { margin-right:14px; color:var(--muted); text-decoration:none; cursor:pointer; padding-bottom:4px; }
+nav a.on { color:var(--fg); border-bottom:2px solid var(--accent); }
+main { padding:20px; max-width:1100px; }
+table { border-collapse:collapse; width:100%; }
+th, td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); }
+th { color:var(--muted); font-weight:500; }
+button { font:inherit; padding:4px 12px; border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:6px; cursor:pointer; margin-right:6px; }
+button.danger { color:var(--bad); }
+button:hover { border-color:var(--accent); }
+input { font:inherit; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
+.cards { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:20px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px 16px; min-width:150px; }
+.card .n { font-size:22px; font-weight:600; }
+.muted { color:var(--muted); } .bad { color:var(--bad); } .good { color:var(--good); } .warn { color:var(--warn); }
+.bar { height:6px; background:var(--line); border-radius:3px; width:140px; overflow:hidden; }
+.bar i { display:block; height:100%; background:var(--accent); }
+.toast { position:fixed; right:20px; bottom:20px; max-width:420px; padding:10px 14px; border-radius:8px; background:var(--card); border:1px solid var(--line); }
+.toast.bad { border-color:var(--bad); }
+.row { display:flex; gap:8px; align-items:center; margin:10px 0; flex-wrap:wrap; }
+a.l { color:var(--accent); cursor:pointer; text-decoration:none; }

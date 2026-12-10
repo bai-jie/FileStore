@@ -1,0 +1,362 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api, post, size, type Entry, type Listing, type Location, type Status } from './api'
+
+type Page = 'overview' | 'locations' | 'files' | 'tasks'
+type Notify = (text: string, bad?: boolean) => void
+
+const NAMES: Record<Page, string> = { overview: '概览', locations: '存储位置', files: '文件', tasks: '任务' }
+
+/** 定时重新取数据。 */
+function useLoad<T>(load: () => Promise<T>, every?: number) {
+  const [data, setData] = useState<T>()
+  const [error, setError] = useState<string>()
+  const loadRef = useRef(load)
+  loadRef.current = load
+  const reload = useCallback(() => {
+    loadRef.current().then(
+      (d) => {
+        setData(d)
+        setError(undefined)
+      },
+      (e: Error) => setError(e.message),
+    )
+  }, [])
+  useEffect(() => {
+    reload()
+    if (!every) return
+    const t = setInterval(reload, every)
+    return () => clearInterval(t)
+  }, [reload, every])
+  return { data, error, reload }
+}
+
+export default function App() {
+  const [page, setPage] = useState<Page>('overview')
+  const [path, setPath] = useState('/')
+  const [toast, setToast] = useState<{ text: string; bad: boolean }>()
+  const timer = useRef<number>(0)
+  const notify: Notify = (text, bad = false) => {
+    setToast({ text, bad })
+    clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => setToast(undefined), 6000)
+  }
+  return (
+    <>
+      <header>
+        <b>FileStore</b>
+        <nav>
+          {(Object.keys(NAMES) as Page[]).map((p) => (
+            <a key={p} className={p === page ? 'on' : ''} onClick={() => setPage(p)}>
+              {NAMES[p]}
+            </a>
+          ))}
+        </nav>
+      </header>
+      <main>
+        {page === 'overview' && <Overview />}
+        {page === 'locations' && <Locations notify={notify} />}
+        {page === 'files' && <Files path={path} setPath={setPath} notify={notify} />}
+        {page === 'tasks' && <Tasks notify={notify} />}
+      </main>
+      {toast && <div className={'toast' + (toast.bad ? ' bad' : '')}>{toast.text}</div>}
+    </>
+  )
+}
+
+function Card({ title, value, sub }: { title: string; value: string; sub?: string }) {
+  return (
+    <div className="card">
+      <div className="muted">{title}</div>
+      <div className="n">{value}</div>
+      {sub && <div className="muted">{sub}</div>}
+    </div>
+  )
+}
+
+function Overview() {
+  const s = useLoad(() => api<Status>('/api/status'), 5000)
+  const ev = useLoad(() => api<string[]>('/api/events'), 5000)
+  if (s.error) return <p className="bad">{s.error}</p>
+  if (!s.data) return null
+  const d = s.data
+  return (
+    <>
+      <div className="cards">
+        <Card title="存储位置在线" value={`${d.locations_online} / ${d.locations_total}`} />
+        <Card title="可用空间" value={size(d.capacity_free)} sub={'总 ' + size(d.capacity_total)} />
+        <Card title="内存中未落盘的数据" value={size(d.dirty_bytes)} />
+        <Card
+          title="只在缓存里的数据"
+          value={size(d.cache_only_bytes)}
+          sub={`${d.cache_only_objects} 个 object，还没有持久副本`}
+        />
+      </div>
+      {d.cache_only_objects > 0 && (
+        <p className="warn">
+          提示：有数据目前只有缓存副本。在持久存储位置上线并完成调和之前，这些数据没有持久保障。
+        </p>
+      )}
+      <h3>最近的任务结果</h3>
+      {ev.data?.length ? (
+        <ul>
+          {ev.data
+            .slice(-10)
+            .reverse()
+            .map((e, i) => (
+              <li key={i}>{e}</li>
+            ))}
+        </ul>
+      ) : (
+        <p className="muted">暂无</p>
+      )}
+    </>
+  )
+}
+
+const INTENT_LABEL = { enabled: '启用', 'read-only': '只读', offline: '离线', draining: '排空' } as const
+
+function Locations({ notify }: { notify: Notify }) {
+  const { data, error, reload } = useLoad(() => api<Location[]>('/api/locations'), 5000)
+  const setIntent = async (l: Location, intent: Location['intent']) => {
+    const warn =
+      intent === 'offline'
+        ? `把 ${l.name} 设为离线意图：系统不会再读写它，数据只剩它一份的文件会读不到。继续？`
+        : intent === 'draining'
+          ? `排空 ${l.name}：系统会把它上面的数据按放置要求搬到别处，并不再往里写新数据。继续？`
+          : null
+    if (warn && !confirm(warn)) return
+    try {
+      await post('/api/location/intent', { name: l.name, intent })
+      notify(`${l.name} 的意图已设为 ${INTENT_LABEL[intent]}`)
+    } catch (e) {
+      notify((e as Error).message, true)
+    }
+    reload()
+  }
+  const editTags = async (l: Location) => {
+    const cur = Object.entries(l.tags)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(',')
+    const next = prompt('标签（键=值，逗号分隔；留空清除）', cur)
+    if (next === null) return
+    try {
+      await post('/api/location/tags', { name: l.name, tags: next })
+      notify('标签已更新')
+    } catch (e) {
+      notify((e as Error).message, true)
+    }
+    reload()
+  }
+  if (error) return <p className="bad">{error}</p>
+  if (!data) return null
+  return (
+    <>
+      <table>
+        <thead>
+          <tr>
+            {['名称', '驱动', '状态', '意图', '标签', '可用 / 总空间', '最近错误', '操作'].map((t) => (
+              <th key={t}>{t}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {data.map((l) => (
+            <tr key={l.name}>
+              <td>{l.name}</td>
+              <td>{l.driver}</td>
+              <td className={l.attached && l.online ? 'good' : 'bad'}>
+                {!l.attached ? '没有接入' : l.online ? '在线' : '离线'}
+              </td>
+              <td>{INTENT_LABEL[l.intent]}</td>
+              <td>
+                {Object.entries(l.tags)
+                  .map(([k, v]) => `${k}=${v}`)
+                  .join(', ')}{' '}
+                <a className="l" onClick={() => editTags(l)}>
+                  编辑
+                </a>
+              </td>
+              <td>
+                {size(l.free)} / {size(l.total)}
+                {l.total ? (
+                  <div className="bar">
+                    <i style={{ width: `${Math.max(0, Math.min(100, 100 - ((l.free ?? 0) / l.total) * 100))}%` }} />
+                  </div>
+                ) : null}
+              </td>
+              <td className="bad">{l.error ?? ''}</td>
+              <td>
+                {(Object.keys(INTENT_LABEL) as Location['intent'][])
+                  .filter((i) => i !== l.intent)
+                  .map((i) => (
+                    <button key={i} className={i === 'offline' || i === 'draining' ? 'danger' : ''} onClick={() => setIntent(l, i)}>
+                      {INTENT_LABEL[i]}
+                    </button>
+                  ))}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="muted">
+        意图是你的设置，状态是系统观察到的。排空会把这个存储位置上的数据按放置要求搬走；离线意图让系统不再使用它。
+      </p>
+    </>
+  )
+}
+
+function Files({ path, setPath, notify }: { path: string; setPath: (p: string) => void; notify: Notify }) {
+  const { data, error, reload } = useLoad(() => api<Listing>('/api/ls?' + new URLSearchParams({ path })), undefined)
+  useEffect(reload, [path, reload])
+  const file = useRef<HTMLInputElement>(null)
+  const join = (n: string) => (path === '/' ? '' : path) + '/' + n
+  const run = async (fn: () => Promise<unknown>, ok: string) => {
+    try {
+      await fn()
+      notify(ok)
+    } catch (e) {
+      notify((e as Error).message, true)
+    }
+    reload()
+  }
+  const del = (e: Entry) => {
+    const p = join(e.name)
+    if (e.kind === 'dir') {
+      const typed = prompt(`将递归删除目录 ${p} 及其中所有内容，无法恢复。\n请输入目录名确认：`)
+      if (typed === null) return
+      if (typed !== e.name) return notify('输入与目录名不符，没有删除', true)
+      return run(() => post('/api/delete', { path: p, recursive: 1 }), '已删除')
+    }
+    if (confirm(`删除文件 ${p}？无法恢复。`)) run(() => post('/api/delete', { path: p }), '已删除')
+  }
+  const upload = async () => {
+    const f = file.current?.files?.[0]
+    if (!f) return notify('先选择文件', true)
+    const p = join(f.name)
+    try {
+      await post('/api/upload', { path: p }, f)
+      notify('已上传')
+    } catch (e) {
+      const msg = (e as Error).message
+      if (msg.startsWith('已存在') && confirm(`${p} 已存在，覆盖？`)) {
+        await run(() => post('/api/upload', { path: p, overwrite: 1 }, f), '已覆盖')
+        return
+      }
+      notify(msg, true)
+    }
+    reload()
+  }
+  if (error) return <p className="bad">{error}</p>
+  if (!data) return null
+  const parts = path.split('/').filter(Boolean)
+  const entries = [...data.entries].sort(
+    (a, b) => Number(a.kind !== 'dir') - Number(b.kind !== 'dir') || a.name.localeCompare(b.name),
+  )
+  return (
+    <>
+      <div className="row">
+        <a className="l" onClick={() => setPath('/')}>根</a>
+        {parts.map((p, i) => (
+          <span key={i}>
+            {' / '}
+            <a className="l" onClick={() => setPath('/' + parts.slice(0, i + 1).join('/'))}>{p}</a>
+          </span>
+        ))}
+      </div>
+      <div className="row">
+        <button
+          onClick={() => {
+            const n = prompt('新目录名')
+            if (n) run(() => post('/api/mkdir', { path: join(n) }), '已创建')
+          }}
+        >
+          新建目录
+        </button>
+        <input type="file" ref={file} />
+        <button onClick={upload}>上传</button>
+      </div>
+      <table>
+        <thead>
+          <tr>{['名称', '大小', '修改时间', '操作'].map((t) => <th key={t}>{t}</th>)}</tr>
+        </thead>
+        <tbody>
+          {entries.map((e) => (
+            <tr key={e.name}>
+              <td>
+                {e.kind === 'dir' ? (
+                  <a className="l" onClick={() => setPath(join(e.name))}>{e.name}/</a>
+                ) : e.kind === 'file' ? (
+                  <a className="l" href={'/api/download?' + new URLSearchParams({ path: join(e.name) })}>{e.name}</a>
+                ) : (
+                  e.name + ' →'
+                )}
+              </td>
+              <td>{e.kind === 'file' ? size(e.length) : ''}</td>
+              <td>{new Date(Number(e.mtime)).toLocaleString()}</td>
+              <td>
+                <button
+                  onClick={() => {
+                    const n = prompt('改名为（完整路径）', join(e.name))
+                    if (n && n !== join(e.name)) run(() => post('/api/rename', { from: join(e.name), to: n }), '已改名')
+                  }}
+                >
+                  改名
+                </button>
+                <button className="danger" onClick={() => del(e)}>删除</button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {!entries.length && <p className="muted">空目录</p>}
+    </>
+  )
+}
+
+const TASKS: { name: string; label: string; desc: string; warn?: string }[] = [
+  { name: 'reconcile', label: '调和', desc: '按放置策略补齐缺的副本、移除多余的副本' },
+  { name: 'reclaim', label: '回收', desc: '删除已经没有引用、过了宽限期的 object' },
+  { name: 'evict', label: '淘汰缓存', desc: '去掉过期的缓存副本（只有缓存副本的数据不会被淘汰）' },
+  { name: 'check', label: '核对', desc: '读出每个副本，核对大小和校验和（只检查，不改动）' },
+  {
+    name: 'repair',
+    label: '核对并修复',
+    desc: '核对，并去掉已确认损坏、且有完好副本的副本记录',
+    warn: '修复会去掉损坏副本的记录。只有存在另一份校验通过的副本时才会去掉。继续？',
+  },
+]
+
+function Tasks({ notify }: { notify: Notify }) {
+  const [busy, setBusy] = useState<string>()
+  const run = async (t: (typeof TASKS)[number]) => {
+    if (t.warn && !confirm(t.warn)) return
+    setBusy(t.name)
+    try {
+      const r = await post<{ message: string }>('/api/maintain', { task: t.name })
+      notify(r.message)
+    } catch (e) {
+      notify((e as Error).message, true)
+    }
+    setBusy(undefined)
+  }
+  return (
+    <>
+      <table>
+        <tbody>
+          {TASKS.map((t) => (
+            <tr key={t.name}>
+              <td>{t.label}</td>
+              <td className="muted">{t.desc}</td>
+              <td>
+                <button className={t.warn ? 'danger' : ''} disabled={busy !== undefined} onClick={() => run(t)}>
+                  {busy === t.name ? '运行中…' : '运行'}
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="muted">后台线程在存储位置状态变化时会自动调和，并定期回收和淘汰；这里是手动触发。</p>
+    </>
+  )
+}
