@@ -102,6 +102,8 @@ gc_queue(object_id, location_id, due_at, claimed)   -- 待物理删除的 object
 - `max_object_size` 只是写入时参数，可随时修改，只影响之后新写的 object 和整理产物；已有 object 的实际大小记在元数据中，读路径不依赖配置。
 - 小于存储位置硬下限的数据不能放入该存储位置（例如很小的 blob 不放网盘）。
 - 压缩、加密、副本、迁移都以 object 为单位。
+- object 要有大小上限的理由：压缩、加密、校验时整个 object 要进内存；云盘有请求大小限制；它是迁移的粒度；读 slice 时要取整个 object，越大读放大越严重。
+- slice 只引用一个 object 的理由：副本、迁移、回收、纠删码都以 object 为单位，一个 slice 只引用一个 object，读它只需取一个 object，`live_bytes` 的记账也只需对一个 object 加减。代价只是多几行元数据。
 
 ## 一致性约定
 
