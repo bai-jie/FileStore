@@ -510,13 +510,33 @@ fn run(cli: Cli) -> Result<(), Failure> {
             daemon.fs.flush_all();
             daemon.stop();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            all(windows, feature = "winfsp")
+        )))]
         Command::Mount { .. } => {
-            return Err(
-                "这个平台还不能挂载；用 serve 启动后，在系统里连接 WebDAV 地址（/dav/）".into(),
-            );
+            return Err("这个版本不带挂载；用 serve 启动后，在系统里连接 WebDAV 地址（/dav/）。Windows 上要挂载需要安装 WinFsp 并使用带 winfsp 特性的版本".into());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(windows, feature = "winfsp"))]
+        Command::Mount {
+            mountpoint, web, ..
+        } => {
+            filestore_winfsp::init().map_err(|e| format!("{e}；请先安装 WinFsp"))?;
+            let daemon = start_daemon(open_all(&cli.db)?, web.as_deref())?;
+            // 挂载点写盘符（如 Z:）或一个不存在的目录。
+            let mounted = filestore_winfsp::mount(daemon.fs.clone(), mountpoint.to_str())?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            ctrlc::set_handler(move || {
+                let _ = tx.send(());
+            })
+            .map_err(|e| e.to_string())?;
+            println!("已挂载，Ctrl-C 卸载");
+            let _ = rx.recv();
+            mounted.stop();
+            daemon.stop();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Mount {
             mountpoint,
             allow_other,
@@ -527,10 +547,13 @@ fn run(cli: Cli) -> Result<(), Failure> {
             // Ctrl-C 和终止信号：请内核卸载，挂载调用随之返回，剩余数据在返回后刷出。
             let target = mountpoint.clone();
             ctrlc::set_handler(move || {
-                let _ = std::process::Command::new("fusermount3")
-                    .arg("-u")
-                    .arg(&target)
-                    .status();
+                #[cfg(target_os = "linux")]
+                let mut cmd = std::process::Command::new("fusermount3");
+                #[cfg(target_os = "linux")]
+                cmd.arg("-u");
+                #[cfg(target_os = "macos")]
+                let mut cmd = std::process::Command::new("umount");
+                let _ = cmd.arg(&target).status();
             })
             .map_err(|e| e.to_string())?;
             let r = filestore_fuse::mount(fs, &mountpoint, allow_other).map_err(|e| e.to_string());

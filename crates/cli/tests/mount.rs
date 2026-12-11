@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(target_os = "linux")] // 真实挂载测试只在 Linux 上跑；macOS 的 macFUSE 需要手动批准内核扩展。
 //! 真实挂载：需要 /dev/fuse 和 fusermount3，没有就跳过。
 
 use std::path::Path;

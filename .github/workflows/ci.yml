@@ -36,8 +36,15 @@ jobs:
         os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      # FUSE 挂载只在 Linux 上。
-      - run: cargo test --workspace --exclude filestore-fuse
+      # macOS 要先装 macFUSE（挂载用）和 pkg-config（找它）；只编译，不加载内核扩展。
+      - name: macFUSE
+        if: runner.os == 'macOS'
+        run: brew install --cask macfuse && brew install pkgconf
+      # Windows 的挂载在下面单独的任务里测，这里不依赖 WinFsp。
+      - if: runner.os == 'Windows'
+        run: cargo test --workspace --exclude filestore-fuse --exclude filestore-winfsp
+      - if: runner.os == 'macOS'
+        run: cargo test --workspace
 
   frontend:
     runs-on: ubuntu-latest
@@ -71,10 +78,28 @@ jobs:
             exe: filestore.exe
     steps:
       - uses: actions/checkout@v7
+      - name: macFUSE
+        if: runner.os == 'macOS'
+        run: brew install --cask macfuse && brew install pkgconf
       - run: cargo build --release -p filestore-cli
       - uses: actions/upload-artifact@v7
         with:
           name: filestore-${{ matrix.os }}
           path: target/release/${{ matrix.exe }}
           if-no-files-found: error
+          retention-days: 14
+
+  # 用真实的 WinFsp 挂载，在资源管理器同样的文件接口上做一遍读写。
+  windows-mount:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 安装 WinFsp
+        run: choco install winfsp -y --no-progress
+      - run: cargo build --release -p filestore-cli --features winfsp
+      - run: powershell -File tests/winfsp/smoke.ps1 target/release/filestore.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: filestore-windows-winfsp
+          path: target/release/filestore.exe
           retention-days: 14

@@ -68,18 +68,43 @@ fn ctx(req: &Request) -> Ctx {
 /// 只在需要按组判断的操作（改属主属组）里用。读不到时退回没有附加组。
 fn ctx_with_groups(req: &Request) -> Ctx {
     let mut c = ctx(req);
-    let pid = req.pid();
-    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status"))
-        && let Some(line) = status.lines().find(|l| l.starts_with("Groups:"))
-    {
-        c.groups = line
-            .trim_start_matches("Groups:")
-            .split_whitespace()
-            .filter_map(|g| g.parse().ok())
-            .collect();
-    }
+    c.groups = supplementary_groups(req.pid());
     c
 }
+
+/// Linux 从 `/proc` 读。其他系统没有这个办法，退回没有附加组：
+/// 非属主的用户按附加组改组归属会被拒绝，其余不受影响。
+#[cfg(target_os = "linux")]
+fn supplementary_groups(pid: u32) -> Vec<u32> {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return vec![];
+    };
+    status
+        .lines()
+        .find(|l| l.starts_with("Groups:"))
+        .map(|line| {
+            line.trim_start_matches("Groups:")
+                .split_whitespace()
+                .filter_map(|g| g.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn supplementary_groups(_pid: u32) -> Vec<u32> {
+    vec![]
+}
+
+// macOS 上同样的两个意思叫 RENAME_EXCL 和 RENAME_SWAP。
+#[cfg(target_os = "macos")]
+const NO_REPLACE: fuser::RenameFlags = fuser::RenameFlags::RENAME_EXCL;
+#[cfg(target_os = "macos")]
+const EXCHANGE: fuser::RenameFlags = fuser::RenameFlags::RENAME_SWAP;
+#[cfg(not(target_os = "macos"))]
+const NO_REPLACE: fuser::RenameFlags = fuser::RenameFlags::RENAME_NOREPLACE;
+#[cfg(not(target_os = "macos"))]
+const EXCHANGE: fuser::RenameFlags = fuser::RenameFlags::RENAME_EXCHANGE;
 
 fn err(e: &FsError) -> Errno {
     Errno::from_i32(e.errno())
@@ -235,12 +260,13 @@ impl fuser::Filesystem for FuseFs {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
-        let kind = match mode & libc::S_IFMT {
-            libc::S_IFREG => Kind::File,
-            libc::S_IFIFO => Kind::Fifo,
-            libc::S_IFSOCK => Kind::Socket,
-            libc::S_IFCHR => Kind::CharDev,
-            libc::S_IFBLK => Kind::BlockDev,
+        // S_IF* 在 macOS 上是 u16，Linux 上是 u32。
+        let kind = match mode & libc::S_IFMT as u32 {
+            m if m == libc::S_IFREG as u32 => Kind::File,
+            m if m == libc::S_IFIFO as u32 => Kind::Fifo,
+            m if m == libc::S_IFSOCK as u32 => Kind::Socket,
+            m if m == libc::S_IFCHR as u32 => Kind::CharDev,
+            m if m == libc::S_IFBLK as u32 => Kind::BlockDev,
             _ => return reply.error(Errno::EINVAL),
         };
         let n = match name(n) {
@@ -339,8 +365,8 @@ impl fuser::Filesystem for FuseFs {
             _ => return reply.error(Errno::EINVAL),
         };
         let f = NameRenameFlags {
-            no_replace: flags.contains(fuser::RenameFlags::RENAME_NOREPLACE),
-            exchange: flags.contains(fuser::RenameFlags::RENAME_EXCHANGE),
+            no_replace: flags.contains(NO_REPLACE),
+            exchange: flags.contains(EXCHANGE),
         };
         match self.fs.rename(&ctx(req), parent.0, n, newparent.0, nn, f) {
             Ok(()) => reply.ok(),

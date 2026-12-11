@@ -1,0 +1,11 @@
+[package]
+name = "filestore-winfsp"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+# 只在 Windows 上有内容。构建需要先安装 WinFsp（链接它的导入库），
+# 所以命令行里它是可选特性 `winfsp`，默认不带。
+[target.'cfg(windows)'.dependencies]
+filestore-core = { path = "../core" }
+winfsp_wrs = "0.4.1"
