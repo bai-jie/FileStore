@@ -17,7 +17,8 @@ function Main() {
   const notify: Notify = (text, bad = false) => {
     setToast({ text, bad })
     clearTimeout(timer.current)
-    timer.current = window.setTimeout(() => setToast(undefined), 6000)
+    // 错误要看清再关，不自动消失；成功的提示几秒后收起
+    if (!bad) timer.current = window.setTimeout(() => setToast(undefined), 4000)
   }
   return (
     <>
@@ -39,7 +40,12 @@ function Main() {
         {page === 'tasks' && <Tasks notify={notify} />}
       </main>
       <DialogHost />
-      {toast && <div className={'toast' + (toast.bad ? ' bad' : '')}>{toast.text}</div>}
+      {toast && (
+        <div className={'toast' + (toast.bad ? ' bad' : '')} role={toast.bad ? 'alert' : 'status'}>
+          <span>{toast.text}</span>
+          <button className="x" aria-label="关闭" onClick={() => setToast(undefined)}>×</button>
+        </div>
+      )}
     </>
   )
 }

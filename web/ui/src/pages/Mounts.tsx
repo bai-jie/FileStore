@@ -102,7 +102,6 @@ export function Mounts({ notify }: { notify: Notify }) {
           title="选择挂载点"
           emptyOnly
           start={mountpoint.startsWith('/') ? mountpoint.replace(/\/[^/]*$/, '') || '/' : ''}
-          notify={notify}
           onClose={() => setPicking(false)}
           onPick={(p) => {
             setMountpoint(p)

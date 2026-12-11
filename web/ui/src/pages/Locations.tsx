@@ -195,7 +195,6 @@ function AddLocation({ notify, done }: { notify: Notify; done: () => void }) {
         <DirPicker
           title="选择存放文件内容的目录"
           start={path.startsWith('/') ? path : ''}
-          notify={notify}
           onClose={() => setPicking(false)}
           onPick={(p) => {
             setPath(p)

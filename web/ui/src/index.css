@@ -48,8 +48,11 @@ p.warn { background:var(--warn-bg); border-radius:8px; padding:8px 12px; }
 .badge.warn { background:var(--warn-bg); color:var(--warn); }
 .bar { height:6px; background:var(--line); border-radius:3px; width:140px; overflow:hidden; margin-top:4px; }
 .bar i { display:block; height:100%; background:var(--accent); border-radius:3px; }
-.toast { position:fixed; right:20px; bottom:20px; z-index:30; max-width:420px; padding:10px 16px; border-radius:var(--radius); background:var(--surface); border:1px solid var(--line); border-left:4px solid var(--good); box-shadow:0 8px 24px rgba(16,24,40,.18); }
-.toast.bad { border-left-color:var(--bad); }
+.toast { position:fixed; top:64px; left:50%; transform:translateX(-50%); z-index:30; display:flex; gap:12px; align-items:flex-start; max-width:min(640px, 92vw); padding:10px 14px 10px 16px; border-radius:var(--radius); background:var(--good-bg); color:var(--good); border:1px solid var(--good); box-shadow:0 8px 24px rgba(16,24,40,.2); font-weight:500; animation:drop .18s ease-out; }
+.toast.bad { background:var(--bad-bg); color:var(--bad); border-color:var(--bad); }
+.toast button.x { border:none; background:none; color:inherit; font-size:18px; line-height:1; padding:0 2px; margin:0; }
+@keyframes drop { from { opacity:0; transform:translate(-50%, -8px); } }
+.alert { background:var(--bad-bg); color:var(--bad); border:1px solid var(--bad); border-radius:8px; padding:8px 12px; }
 .row { display:flex; gap:8px; align-items:center; margin:10px 0; flex-wrap:wrap; }
 .row.end { justify-content:flex-end; margin-top:16px; }
 .row .wide { flex:1 1 280px; min-width:200px; }
