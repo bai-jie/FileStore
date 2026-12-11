@@ -7,6 +7,7 @@ New-Item -ItemType Directory "$work\disk" | Out-Null
 $db = "$work\fs.db"
 function Fs { & $Exe --db $db @args; if ($LASTEXITCODE -ne 0) { throw "filestore $args 失败" } }
 function Check($cond, $msg) { if (-not $cond) { throw "失败：$msg" } else { Write-Host "ok: $msg" } }
+function Annotate($text) { Write-Host ("::error::" + ($text -replace "`r?`n", " | ")) }
 
 Fs fs create
 Fs location add d1 --driver local-dir -c "path=$work\disk"
@@ -45,6 +46,13 @@ try {
     Check (-not (Test-Path X:\d)) "递归删除目录"
     Remove-Item X:\a.txt
     Check (-not (Test-Path X:\a.txt)) "删除文件"
+} catch {
+    # 把原因放进 GitHub 的注解里，不登录也能读到。
+    Annotate ("冒烟测试失败：" + $_.Exception.Message + " @ " + $_.InvocationInfo.ScriptLineNumber)
+    foreach ($f in @("$work\mount.log", "$work\mount.err")) {
+        if (Test-Path $f) { Annotate ($f + ": " + (Get-Content $f -Raw)) }
+    }
+    throw
 } finally {
     if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
 }
