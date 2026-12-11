@@ -332,6 +332,7 @@ dependencies = [
  "filestore-fuse",
  "filestore-web",
  "filestore-winfsp",
+ "getrandom",
  "tempfile",
 ]
 

@@ -406,13 +406,13 @@ fn commands_coexist_with_a_running_serve() {
         .unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap());
     let server = Server(child);
-    loop {
+    let web_addr = loop {
         let mut l = String::new();
         assert!(lines.read_line(&mut l).unwrap() > 0);
-        if l.starts_with("网页界面") {
-            break;
+        if let Some(rest) = l.strip_prefix("网页界面：http://") {
+            break rest.trim().trim_end_matches('/').to_string();
         }
-    }
+    };
     std::thread::spawn(move || for _ in lines.lines() {});
 
     let run = |args: &[&str]| {
@@ -445,13 +445,90 @@ fn commands_coexist_with_a_running_serve() {
         assert!(o.status.success(), "{args:?}: {}", text(&o));
         assert!(!text(&o).contains("警告"), "{args:?}: {}", text(&o));
     }
-    // 改动文件和目录：会和运行中的 serve 内存里的状态冲突，拒绝。
+    // 文件和 blob 命令转给运行中的 serve 执行：内容、输出和结果都和直接执行一样。
+    let run_in = |args: &[&str], input: &[u8]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(input).unwrap();
+        c.wait_with_output().unwrap()
+    };
+    let o = run(&["file", "mkdir", "/docs"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = run_in(&["file", "put", "/docs/a.txt"], b"hello through serve");
+    assert!(o.status.success(), "{}", text(&o));
+    let local = dir.path().join("local.bin");
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&local, &big).unwrap();
+    let o = run(&[
+        "file",
+        "put",
+        "/docs/big.bin",
+        "--file",
+        local.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = run(&["file", "cat", "/docs/a.txt"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(o.stdout, b"hello through serve");
+    let o = run(&["file", "cat", "/docs/big.bin"]);
+    assert!(
+        o.status.success() && o.stdout == big,
+        "{:?} {} {}",
+        o.status,
+        o.stdout.len(),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(text(&run(&["file", "ls", "/docs"])).contains("a.txt"));
+    // 同一个 serve 的 WebDAV 立即看到命令行写入的内容。
+    let (c, body) = http(&web_addr, "GET", "/dav/docs/a.txt", &[], b"");
+    assert_eq!((c, body.as_slice()), (200, &b"hello through serve"[..]));
+    let o = run(&["file", "rm", "/nothing"]);
+    assert!(!o.status.success());
+    assert!(text(&o).contains("错误"), "{}", text(&o));
+    let id = String::from_utf8(run(&["blob", "create"]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(
+        run_in(&["blob", "write", &id], b"blob data")
+            .status
+            .success()
+    );
+    assert_eq!(run(&["blob", "read", &id]).stdout, b"blob data");
+    let saved = dir.path().join("saved.bin");
+    assert!(
+        run(&["blob", "read", &id, "--out", saved.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read(&saved).unwrap(), b"blob data");
+    // 连接信息只有本人能读；令牌不对的连接被拒绝，什么也执行不了。
+    let ep = dir.path().join("fs.db.daemon.addr");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&ep).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let text_ep = std::fs::read_to_string(&ep).unwrap();
+    let cmd_addr = text_ep.split(' ').next().unwrap();
+    let mut c = TcpStream::connect(cmd_addr).unwrap();
+    c.write_all(b"FILESTORE-CLI 1 wrong\n").unwrap();
+    let mut reply = Vec::new();
+    c.read_to_end(&mut reply).unwrap();
+    assert!(String::from_utf8_lossy(&reply).contains("令牌不对"));
+    // 其他会改动数据的命令不能转发，说明原因。
     for args in [
-        &["file", "mkdir", "/docs"][..],
-        &["file", "rm", "/nothing"],
-        &["file", "put", "/a.txt"],
-        &["blob", "create"],
-        &["location", "remove", "disk1"],
+        &["location", "remove", "disk1"][..],
         &["maintain", "reconcile"],
         &["maintain", "reclaim"],
     ] {
@@ -463,14 +540,6 @@ fn commands_coexist_with_a_running_serve() {
             text(&o)
         );
     }
-    // 读文件内容要接入存储位置，而它们被占着：失败并说明原因。
-    let o = run(&["file", "cat", "/a.txt"]);
-    assert!(!o.status.success());
-    assert!(
-        text(&o).contains("正被另一个 filestore 实例使用"),
-        "{}",
-        text(&o)
-    );
     // 查看状态：成功，并说明这个位置被占用。
     for args in [&["location", "status"][..], &["maintain", "status"]] {
         let o = run(args);
@@ -491,6 +560,12 @@ fn commands_coexist_with_a_running_serve() {
     );
     // serve 停掉之后一切恢复。
     drop(server);
-    assert!(run(&["file", "mkdir", "/docs"]).status.success());
-    assert!(run(&["file", "put", "/docs/a.txt"]).status.success());
+    assert!(run(&["file", "mkdir", "/after"]).status.success());
+    assert!(
+        run_in(&["file", "put", "/after/a.txt"], b"direct")
+            .status
+            .success()
+    );
+    assert_eq!(run(&["file", "cat", "/after/a.txt"]).stdout, b"direct");
+    // 进程是被强行结束的，留下的连接信息过期了，但不影响上面的直接执行：以锁为准。
 }

@@ -113,14 +113,30 @@ fn describe(a: &Attr) -> String {
     )
 }
 
-pub fn run(fs: &Fs, cmd: FileCommand) -> Result<(), String> {
+/// 命令的输入输出。本地执行时是进程的标准输入输出，转给常驻进程执行时是连接的两端。
+pub struct Io<'a> {
+    pub stdin: &'a mut dyn Read,
+    pub out: &'a mut dyn Write,
+}
+
+macro_rules! outln {
+    ($io:expr) => {
+        writeln!($io.out).map_err(|x| x.to_string())?
+    };
+    ($io:expr, $($arg:tt)*) => {
+        writeln!($io.out, $($arg)*).map_err(|x| x.to_string())?
+    };
+}
+pub(crate) use outln;
+
+pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
     let ctx = Ctx::root();
     match cmd {
         FileCommand::Ls { path } => {
             let ino = resolve(fs, &ctx, &path)?;
             let attr = fs.getattr(ino).map_err(e)?;
             if attr.kind != Kind::Dir {
-                println!("{}  {}", describe(&attr), path);
+                outln!(io, "{}  {}", describe(&attr), path);
                 return Ok(());
             }
             let mut after: Option<String> = None;
@@ -136,7 +152,7 @@ pub fn run(fs: &Fs, cmd: FileCommand) -> Result<(), String> {
                     } else {
                         String::new()
                     };
-                    println!("{}  {}{}", describe(&a), ent.name, suffix);
+                    outln!(io, "{}  {}{}", describe(&a), ent.name, suffix);
                 }
                 after = page.last().map(|x| x.name.clone());
             }
@@ -164,9 +180,7 @@ pub fn run(fs: &Fs, cmd: FileCommand) -> Result<(), String> {
             match file {
                 Some(p) => data = std::fs::read(&p).map_err(|x| format!("{}：{x}", p.display()))?,
                 None => {
-                    std::io::stdin()
-                        .read_to_end(&mut data)
-                        .map_err(|x| x.to_string())?;
+                    io.stdin.read_to_end(&mut data).map_err(|x| x.to_string())?;
                 }
             }
             let (dir, name) = parent_of(fs, &ctx, &path)?;
@@ -190,14 +204,13 @@ pub fn run(fs: &Fs, cmd: FileCommand) -> Result<(), String> {
             })();
             fs.close(ino).map_err(e)?;
             r.map_err(e)?;
-            println!("已写入 {} 字节", data.len());
+            outln!(io, "已写入 {} 字节", data.len());
         }
         FileCommand::Cat { path } => {
             let ino = resolve(fs, &ctx, &path)?;
             fs.open(&ctx, ino, true, false).map_err(e)?;
             let r = (|| {
                 let len = fs.getattr(ino)?.length;
-                let mut out = std::io::stdout().lock();
                 let mut off = 0;
                 while off < len {
                     let chunk = fs.read(ino, off, (4 << 20).min(len - off))?;
@@ -205,7 +218,8 @@ pub fn run(fs: &Fs, cmd: FileCommand) -> Result<(), String> {
                         break;
                     }
                     off += chunk.len() as u64;
-                    out.write_all(&chunk)
+                    io.out
+                        .write_all(&chunk)
                         .map_err(|x| FsError::Meta(x.to_string()))?;
                 }
                 Ok(())
@@ -264,10 +278,13 @@ pub fn run(fs: &Fs, cmd: FileCommand) -> Result<(), String> {
         FileCommand::Stat { path } => {
             let ino = resolve(fs, &ctx, &path)?;
             let a = fs.getattr(ino).map_err(e)?;
-            println!("{}", describe(&a));
-            println!(
+            outln!(io, "{}", describe(&a));
+            outln!(
+                io,
                 "修改 {}  变更 {}  访问 {}（毫秒）",
-                a.mtime.0, a.ctime.0, a.atime.0
+                a.mtime.0,
+                a.ctime.0,
+                a.atime.0
             );
         }
         FileCommand::Chmod { mode, path } => {
@@ -299,8 +316,8 @@ pub fn run(fs: &Fs, cmd: FileCommand) -> Result<(), String> {
             XattrCommand::Get { path, name } => {
                 let ino = resolve(fs, &ctx, &path)?;
                 let v = fs.get_xattr(&ctx, ino, &name).map_err(e)?;
-                std::io::stdout().write_all(&v).map_err(|x| x.to_string())?;
-                println!();
+                io.out.write_all(&v).map_err(|x| x.to_string())?;
+                outln!(io);
             }
             XattrCommand::Set { path, name, value } => {
                 let ino = resolve(fs, &ctx, &path)?;
@@ -310,7 +327,7 @@ pub fn run(fs: &Fs, cmd: FileCommand) -> Result<(), String> {
             XattrCommand::List { path } => {
                 let ino = resolve(fs, &ctx, &path)?;
                 for n in fs.list_xattr(ino).map_err(e)? {
-                    println!("{n}");
+                    outln!(io, "{n}");
                 }
             }
             XattrCommand::Rm { path, name } => {

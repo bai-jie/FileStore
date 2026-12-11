@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 mod files;
+mod remote;
 
 use clap::{Parser, Subcommand};
 use filestore_core::clock::{Clock, SystemClock};
@@ -260,7 +261,11 @@ impl DaemonLock {
             .open(&path)
             .map_err(|e| format!("{}：{e}", path.display()))?;
         match f.try_lock() {
-            Ok(()) => Ok(Self(f)),
+            Ok(()) => {
+                // 上一个常驻进程崩溃时可能留下连接信息，新的会在启动后重新写入。
+                let _ = std::fs::remove_file(remote::endpoint_path(db));
+                Ok(Self(f))
+            }
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err("另一个 serve、mount 或正在改动数据的命令正在使用这个元数据库".into())
             }
@@ -314,6 +319,7 @@ fn modifies_files(c: &Command) -> bool {
 
 struct Daemon {
     _lock: DaemonLock,
+    listener: remote::Listener,
     fs: Arc<filestore_core::naming::Fs>,
     maintainer: filestore_core::maintenance::Maintainer,
     web: Option<filestore_web::Server>,
@@ -321,6 +327,7 @@ struct Daemon {
 
 impl Daemon {
     fn stop(self) {
+        self.listener.stop();
         if let Some(w) = self.web {
             w.stop();
         }
@@ -340,6 +347,37 @@ fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
         filestore_core::naming::Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock))
             .map_err(|e| e.to_string())?,
     );
+    // 命令行在发现常驻进程时，把文件和 blob 命令转给它执行。
+    let handler: Arc<remote::Handler> = {
+        let (fs, layer) = (fs.clone(), o.layer.clone());
+        Arc::new(
+            move |args: Vec<String>, stdin: &mut dyn Read, out: &mut dyn Write| {
+                let cli = Cli::try_parse_from(std::iter::once("filestore".to_string()).chain(args))
+                    .map_err(|e| e.to_string())?;
+                let mut io = files::Io { stdin, out };
+                match cli.command {
+                    // 本地文件由命令行那一侧读写，内容经输入输出传过来。
+                    Command::File(mut cmd) => {
+                        if let files::FileCommand::Put { file, .. } = &mut cmd {
+                            *file = None;
+                        }
+                        files::run(&fs, cmd, &mut io)
+                    }
+                    Command::Blob(mut cmd) => {
+                        match &mut cmd {
+                            BlobCommand::Write { file, .. } => *file = None,
+                            BlobCommand::Read { out, .. } => *out = None,
+                            _ => {}
+                        }
+                        blob(&layer, cmd, &mut io)
+                    }
+                    _ => Err("这条命令不能转给运行中的服务".into()),
+                }
+            },
+        )
+    };
+    let listener = remote::Listener::start(&o.db_path, handler)
+        .map_err(|e| format!("无法开启命令行接口：{e}"))?;
     let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let log = events.clone();
     let maintainer = filestore_core::maintenance::Maintainer::start(
@@ -392,6 +430,7 @@ fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
     };
     Ok(Daemon {
         _lock: lock,
+        listener,
         fs,
         maintainer,
         web,
@@ -514,7 +553,75 @@ fn blob_id(s: &str) -> Result<BlobId, Failure> {
     BlobId::parse(s).ok_or_else(|| format!("不是有效的 blob id：{s}"))
 }
 
+/// 常驻进程在运行时，返回它的连接信息。靠 `.daemon` 锁判断有没有，连接信息只是线索。
+fn running_daemon(db: &std::path::Path) -> Result<Option<remote::Endpoint>, Failure> {
+    if !db.exists() {
+        return Ok(None);
+    }
+    let Ok(f) = std::fs::File::open(daemon_lock_path(db)) else {
+        return Ok(None);
+    };
+    match f.try_lock_shared() {
+        Ok(()) => {
+            let _ = f.unlock();
+            return Ok(None);
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(_)) => return Ok(None),
+    }
+    // 常驻进程刚启动时连接信息可能还没写好，等一会儿。
+    for _ in 0..30 {
+        if let Some(ep) = remote::read_endpoint(db) {
+            return Ok(Some(ep));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err("serve 或 mount 正在使用这个元数据库，但找不到它的命令行接口（它可能是旧版本）".into())
+}
+
+/// 把文件或 blob 命令转给运行中的常驻进程执行。
+fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Failure> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let open = |p: &PathBuf| std::fs::File::open(p).map_err(|x| format!("{}：{x}", p.display()));
+    let mut local_file;
+    let mut stdin_handle;
+    let stdin: Option<&mut dyn Read> = match command {
+        Command::File(files::FileCommand::Put { file, .. })
+        | Command::Blob(BlobCommand::Write { file, .. }) => match file {
+            Some(p) => {
+                local_file = open(p)?;
+                Some(&mut local_file)
+            }
+            None => {
+                stdin_handle = std::io::stdin();
+                Some(&mut stdin_handle)
+            }
+        },
+        _ => None,
+    };
+    let mut out_file;
+    let mut out_std;
+    let out: &mut dyn Write = match command {
+        Command::Blob(BlobCommand::Read { out: Some(p), .. }) => {
+            out_file = std::fs::File::create(p).map_err(|x| format!("{}：{x}", p.display()))?;
+            &mut out_file
+        }
+        _ => {
+            out_std = std::io::stdout().lock();
+            &mut out_std
+        }
+    };
+    remote::call(ep, &args, stdin, out)?;
+    out.flush().map_err(|e| e.to_string())
+}
+
 fn run(cli: Cli) -> Result<(), Failure> {
+    if matches!(cli.command, Command::File(_) | Command::Blob(_))
+        && let Some(db) = &cli.db
+        && let Some(ep) = running_daemon(db)?
+    {
+        return forward(&cli.command, &ep);
+    }
     let _guard = match &cli.db {
         Some(db) if modifies_files(&cli.command) => DaemonLock::hold_while_modifying(db)?,
         _ => None,
@@ -818,7 +925,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let o = open_all(&cli.db, need)?;
             let fs = filestore_core::naming::Fs::new(o.meta, o.layer, Arc::new(SystemClock))
                 .map_err(|e| e.to_string())?;
-            files::run(&fs, cmd)?;
+            files::run(
+                &fs,
+                cmd,
+                &mut files::Io {
+                    stdin: &mut std::io::stdin(),
+                    out: &mut std::io::stdout().lock(),
+                },
+            )?;
         }
         Command::Blob(cmd) => {
             let need = match cmd {
@@ -828,7 +942,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 _ => Need::Nothing,
             };
             let layer = open_layer(&cli.db, need)?;
-            blob(&layer, cmd)?;
+            blob(
+                &layer,
+                cmd,
+                &mut files::Io {
+                    stdin: &mut std::io::stdin(),
+                    out: &mut std::io::stdout().lock(),
+                },
+            )?;
         }
         Command::Maintain(MaintainCommand::Status) => {
             let o = open_all(&cli.db, Need::Report)?;
@@ -918,16 +1039,17 @@ fn run(cli: Cli) -> Result<(), Failure> {
     Ok(())
 }
 
-fn blob(layer: &DataLayer, cmd: BlobCommand) -> Result<(), Failure> {
+fn blob(layer: &DataLayer, cmd: BlobCommand, io: &mut files::Io) -> Result<(), Failure> {
+    use files::outln;
     let e = |e: filestore_core::data::DataError| e.to_string();
     match cmd {
-        BlobCommand::Create => println!("{}", layer.create().map_err(e)?),
+        BlobCommand::Create => outln!(io, "{}", layer.create().map_err(e)?),
         BlobCommand::List => {
             for id in layer.list().map_err(e)? {
-                println!("{id}");
+                outln!(io, "{id}");
             }
         }
-        BlobCommand::Length { id } => println!("{}", layer.length(blob_id(&id)?).map_err(e)?),
+        BlobCommand::Length { id } => outln!(io, "{}", layer.length(blob_id(&id)?).map_err(e)?),
         BlobCommand::Read {
             id,
             offset,
@@ -942,9 +1064,7 @@ fn blob(layer: &DataLayer, cmd: BlobCommand) -> Result<(), Failure> {
                 Some(p) => {
                     std::fs::write(&p, &data).map_err(|x| format!("{}：{x}", p.display()))?
                 }
-                None => std::io::stdout()
-                    .write_all(&data)
-                    .map_err(|x| x.to_string())?,
+                None => io.out.write_all(&data).map_err(|x| x.to_string())?,
             }
         }
         BlobCommand::Write { id, offset, file } => {
@@ -953,14 +1073,12 @@ fn blob(layer: &DataLayer, cmd: BlobCommand) -> Result<(), Failure> {
             match file {
                 Some(p) => data = std::fs::read(&p).map_err(|x| format!("{}：{x}", p.display()))?,
                 None => {
-                    std::io::stdin()
-                        .read_to_end(&mut data)
-                        .map_err(|x| x.to_string())?;
+                    io.stdin.read_to_end(&mut data).map_err(|x| x.to_string())?;
                 }
             }
             layer.write_at(id, offset, &data).map_err(e)?;
             layer.flush(id).map_err(e)?;
-            println!("已写入 {} 字节", data.len());
+            outln!(io, "已写入 {} 字节", data.len());
         }
         BlobCommand::Truncate { id, length } => {
             layer.truncate(blob_id(&id)?, length).map_err(e)?;

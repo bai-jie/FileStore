@@ -9,6 +9,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 filestore-core = { path = "../core" }
 filestore-web = { path = "../web" }
 ctrlc = { version = "3", features = ["termination"] }
+getrandom = "0.4.4"
 
 # Linux 用 FUSE，macOS 用 macFUSE（同一个前端）；Windows 见下。
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
