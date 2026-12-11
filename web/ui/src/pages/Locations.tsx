@@ -66,6 +66,9 @@ export function Locations({ notify }: { notify: Notify }) {
   if (!data) return null
   return (
     <>
+      <p className="muted">
+        意图是你的设置，状态是系统观察到的。排空会把这个存储位置上的数据按放置要求搬走；离线意图让系统不再使用它。
+      </p>
       <table>
         <thead>
           <tr>
@@ -127,9 +130,6 @@ export function Locations({ notify }: { notify: Notify }) {
       </table>
       <AddLocation notify={notify} done={reload} />
       <PolicyPanel notify={notify} />
-      <p className="muted">
-        意图是你的设置，状态是系统观察到的。排空会把这个存储位置上的数据按放置要求搬走；离线意图让系统不再使用它。
-      </p>
     </>
   )
 }
