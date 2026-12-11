@@ -465,3 +465,37 @@ fn policy_is_shown_and_locations_can_be_renamed() {
             .success()
     );
 }
+
+#[test]
+fn maintain_status_points_at_what_needs_doing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    for d in ["d1", "d2"] {
+        std::fs::create_dir(dir.path().join(d)).unwrap();
+    }
+    ok(&db, &["fs", "create", "--tile-size", "1024"], None);
+    let add = |n: &str| {
+        let p = format!("path={}", dir.path().join(n).display());
+        ok(
+            &db,
+            &["location", "add", n, "--driver", "local-dir", "-c", &p],
+            None,
+        );
+    };
+    add("d1");
+    ok(&db, &["file", "put", "/a.txt"], Some(b"status"));
+    let s = ok(&db, &["maintain", "status"], None);
+    assert!(
+        s.contains("1 个 object") && s.contains("没有待处理的事"),
+        "{s}"
+    );
+
+    // 策略要两份，但只有一个位置：副本不足。
+    ok(&db, &["fs", "policy", "--copies", "2"], None);
+    let s = ok(&db, &["maintain", "status"], None);
+    assert!(s.contains("1 个 object 的副本不足"), "{s}");
+    add("d2");
+    ok(&db, &["maintain", "reconcile"], None);
+    let s = ok(&db, &["maintain", "status"], None);
+    assert!(s.contains("没有待处理的事"), "{s}");
+}

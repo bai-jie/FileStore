@@ -174,6 +174,8 @@ enum BlobCommand {
 
 #[derive(Subcommand)]
 enum MaintainCommand {
+    /// 概况：存储位置、策略、数据量，以及还有什么要处理
+    Status,
     /// 物理删除已到期的待删除 object
     Reclaim,
     /// 让每个 object 的副本符合策略：补缺的，满足后清多余的
@@ -316,6 +318,40 @@ fn open_all(db: &Option<PathBuf>) -> Result<Opened, Failure> {
     })
 }
 
+fn print_locations(o: &Opened) {
+    for (_, m) in &o.attached.managed {
+        m.probe();
+    }
+    use filestore_core::placement::Locations;
+    for l in o.live.locations() {
+        let h = o
+            .attached
+            .managed
+            .iter()
+            .find(|(id, _)| *id == l.id)
+            .map(|(_, m)| m.health());
+        let space = h.as_ref().map(|h| h.space()).unwrap_or((None, None));
+        println!(
+            "{}  {}  {}  总 {}  可用 {}{}",
+            l.name,
+            if l.observed == filestore_core::placement::Observed::Online {
+                "在线"
+            } else {
+                "离线"
+            },
+            locations::intent_name(l.intent),
+            space.0.map_or("未知".into(), |v| v.to_string()),
+            space.1.map_or("未知".into(), |v| v.to_string()),
+            h.and_then(|h| h.last_error())
+                .map(|e| format!("  最近错误：{e}"))
+                .unwrap_or_default()
+        );
+    }
+    for (name, reason) in &o.attached.problems {
+        println!("{name}  没有接入：{reason}");
+    }
+}
+
 fn blob_id(s: &str) -> Result<BlobId, Failure> {
     BlobId::parse(s).ok_or_else(|| format!("不是有效的 blob id：{s}"))
 }
@@ -396,37 +432,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Location(LocationCommand::Status) => {
             let o = open_all(&cli.db)?;
-            for (_, m) in &o.attached.managed {
-                m.probe();
-            }
-            use filestore_core::placement::Locations;
-            for l in o.live.locations() {
-                let h = o
-                    .attached
-                    .managed
-                    .iter()
-                    .find(|(id, _)| *id == l.id)
-                    .map(|(_, m)| m.health());
-                let space = h.as_ref().map(|h| h.space()).unwrap_or((None, None));
-                println!(
-                    "{}  {}  {}  总 {}  可用 {}{}",
-                    l.name,
-                    if l.observed == filestore_core::placement::Observed::Online {
-                        "在线"
-                    } else {
-                        "离线"
-                    },
-                    locations::intent_name(l.intent),
-                    space.0.map_or("未知".into(), |v| v.to_string()),
-                    space.1.map_or("未知".into(), |v| v.to_string()),
-                    h.and_then(|h| h.last_error())
-                        .map(|e| format!("  最近错误：{e}"))
-                        .unwrap_or_default()
-                );
-            }
-            for (name, reason) in &o.attached.problems {
-                println!("{name}  没有接入：{reason}");
-            }
+            print_locations(&o);
         }
         Command::Location(LocationCommand::Usage { name }) => {
             let meta = open_meta(&cli.db, true)?;
@@ -590,6 +596,55 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Blob(cmd) => {
             let layer = open_layer(&cli.db)?;
             blob(&layer, cmd)?;
+        }
+        Command::Maintain(MaintainCommand::Status) => {
+            let o = open_all(&cli.db)?;
+            println!("存储位置：");
+            print_locations(&o);
+            let copies = policy_store::get(&o.meta)
+                .ok()
+                .and_then(|p| p.durable.first().map(|r| r.count))
+                .map_or(1, |c| match c {
+                    filestore_core::placement::Count::N(n) => n,
+                    _ => 1,
+                });
+            let v = locations::overview(&o.meta, copies).map_err(|e| e.to_string())?;
+            let (total, free) = o.layer.capacity();
+            println!(
+                "\n策略：{}",
+                policy_store::describe(&o.meta).map_err(|e| e.to_string())?
+            );
+            println!(
+                "数据：{} 个 object，{} 字节；可用空间 {free} / {total} 字节",
+                v.objects, v.object_bytes
+            );
+            let mut todo = Vec::new();
+            if v.under_replicated > 0 {
+                todo.push(format!(
+                    "{} 个 object 的副本不足：运行 maintain reconcile（存储位置都在线时才补得了）",
+                    v.under_replicated
+                ));
+            }
+            if v.cache_only > 0 {
+                todo.push(format!(
+                    "{} 个 object 只在缓存位置里，还没有持久副本：运行 maintain reconcile",
+                    v.cache_only
+                ));
+            }
+            if v.pending_deletes > 0 {
+                todo.push(format!(
+                    "{} 个文件等待物理删除：到期后运行 maintain reclaim，或让 serve 自动回收",
+                    v.pending_deletes
+                ));
+            }
+            if todo.is_empty() {
+                println!("没有待处理的事。");
+            } else {
+                println!("待处理：");
+                for t in todo {
+                    println!("  - {t}");
+                }
+            }
         }
         Command::Maintain(MaintainCommand::Reclaim) => {
             let layer = open_layer(&cli.db)?;

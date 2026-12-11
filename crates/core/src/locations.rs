@@ -217,6 +217,42 @@ fn find_by_name(meta: &Meta, name: &str) -> Result<LocationId, ControlError> {
         .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))
 }
 
+/// 整个文件系统里数据的概况。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Overview {
+    pub objects: u64,
+    pub object_bytes: u64,
+    /// 持久副本数少于要求的 object 数（不算缓存副本）。
+    pub under_replicated: u64,
+    /// 没有任何持久副本、只在缓存里的 object 数。
+    pub cache_only: u64,
+    /// 等待物理删除的文件数。
+    pub pending_deletes: u64,
+}
+
+/// 数据概况；`copies` 是策略要求的副本数。
+pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
+    Ok(meta.with(|c| {
+        let one = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<i64, crate::data::DataError> {
+            Ok(c.query_row(sql, p, |r| r.get(0))?)
+        };
+        let durable = "(SELECT COUNT(*) FROM replicas r WHERE r.object_id = o.object_id AND r.expire_at IS NULL)";
+        Ok(Overview {
+            objects: one("SELECT COUNT(*) FROM objects", &[])? as u64,
+            object_bytes: one("SELECT COALESCE(SUM(size), 0) FROM objects", &[])? as u64,
+            under_replicated: one(
+                &format!("SELECT COUNT(*) FROM objects o WHERE {durable} < ?1"),
+                &[&(copies as i64)],
+            )? as u64,
+            cache_only: one(
+                &format!("SELECT COUNT(*) FROM objects o WHERE {durable} = 0 AND EXISTS (SELECT 1 FROM replicas r WHERE r.object_id = o.object_id)"),
+                &[],
+            )? as u64,
+            pending_deletes: one("SELECT COUNT(*) FROM gc_queue", &[])? as u64,
+        })
+    })?)
+}
+
 /// 整体替换一个位置的标签。
 pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError> {
     if tags
