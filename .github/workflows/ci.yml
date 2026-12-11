@@ -38,7 +38,8 @@ jobs:
         os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - run: cargo test -p filestore-core -p filestore-web
+      # FUSE 挂载只在 Linux 上。
+      - run: cargo test --workspace --exclude filestore-fuse
 
   frontend:
     runs-on: ubuntu-latest

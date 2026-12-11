@@ -7,9 +7,12 @@ publish.workspace = true
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "env"] }
 filestore-core = { path = "../core" }
-filestore-fuse = { path = "../fuse" }
 filestore-web = { path = "../web" }
 ctrlc = { version = "3", features = ["termination"] }
+
+# 挂载目前只有 Linux 的 FUSE 实现；其他平台用 WebDAV（见接口层文档）。
+[target.'cfg(target_os = "linux")'.dependencies]
+filestore-fuse = { path = "../fuse" }
 
 [[bin]]
 name = "filestore"

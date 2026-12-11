@@ -327,16 +327,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
             // 根目录属于创建文件系统的用户（元数据库文件的属主）。
             let owner = std::fs::metadata(cli.db.as_ref().ok_or("需要 --db")?)
                 .map_err(|e| e.to_string())?;
-            {
+            #[cfg(unix)]
+            let (uid, gid) = {
                 use std::os::unix::fs::MetadataExt;
-                filestore_core::naming::init_root(
-                    &meta,
-                    owner.uid(),
-                    owner.gid(),
-                    SystemClock.now(),
-                )
+                (owner.uid(), owner.gid())
+            };
+            #[cfg(not(unix))]
+            let (uid, gid) = {
+                let _ = &owner;
+                (0, 0)
+            };
+            filestore_core::naming::init_root(&meta, uid, gid, SystemClock.now())
                 .map_err(|e| e.to_string())?;
-            }
             println!("已创建，tile 大小 {tile_size} 字节");
         }
         Command::Fs(FsCommand::Info) => {
@@ -508,6 +510,13 @@ fn run(cli: Cli) -> Result<(), Failure> {
             daemon.fs.flush_all();
             daemon.stop();
         }
+        #[cfg(not(target_os = "linux"))]
+        Command::Mount { .. } => {
+            return Err(
+                "这个平台还不能挂载；用 serve 启动后，在系统里连接 WebDAV 地址（/dav/）".into(),
+            );
+        }
+        #[cfg(target_os = "linux")]
         Command::Mount {
             mountpoint,
             allow_other,

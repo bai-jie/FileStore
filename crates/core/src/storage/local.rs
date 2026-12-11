@@ -11,7 +11,6 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -23,8 +22,88 @@ use super::{
 };
 
 const MIB: u64 = 1024 * 1024;
-const FILE_MODE: u32 = 0o600;
-const DIR_MODE: u32 = 0o700;
+
+/// 平台相关的几件事：新建的文件和目录只有属主能访问（Windows 上不设权限位）、
+/// 设备号、目录落盘、可用空间。
+mod sys {
+    use std::fs::{DirBuilder, Metadata, OpenOptions};
+    use std::io;
+    use std::path::Path;
+
+    pub trait Private {
+        fn private(&mut self) -> &mut Self;
+    }
+
+    #[cfg(unix)]
+    impl Private for OpenOptions {
+        fn private(&mut self) -> &mut Self {
+            std::os::unix::fs::OpenOptionsExt::mode(self, 0o600)
+        }
+    }
+    #[cfg(unix)]
+    impl Private for DirBuilder {
+        fn private(&mut self) -> &mut Self {
+            std::os::unix::fs::DirBuilderExt::mode(self, 0o700)
+        }
+    }
+    #[cfg(not(unix))]
+    impl Private for OpenOptions {
+        fn private(&mut self) -> &mut Self {
+            self
+        }
+    }
+    #[cfg(not(unix))]
+    impl Private for DirBuilder {
+        fn private(&mut self) -> &mut Self {
+            self
+        }
+    }
+
+    /// 所在设备的编号，用来发现盘被换掉。Windows 上拿不到，恒为 0，
+    /// 这时只在接入时核对身份标记。
+    #[cfg(unix)]
+    pub fn device_of(meta: &Metadata) -> u64 {
+        std::os::unix::fs::MetadataExt::dev(meta)
+    }
+    #[cfg(not(unix))]
+    pub fn device_of(_: &Metadata) -> u64 {
+        0
+    }
+
+    /// 把目录项落盘。Windows 不能对目录做这件事，文件系统自己的日志保证目录项的顺序。
+    #[cfg(unix)]
+    pub fn sync_dir(path: &Path) -> io::Result<()> {
+        std::fs::File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    pub fn sync_dir(_: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// （总空间，普通用户可用空间），单位字节。
+    #[cfg(unix)]
+    pub fn space(path: &Path) -> io::Result<(u64, u64)> {
+        let s = rustix::fs::statvfs(path).map_err(io::Error::from)?;
+        Ok((
+            s.f_blocks.saturating_mul(s.f_frsize),
+            s.f_bavail.saturating_mul(s.f_frsize),
+        ))
+    }
+    #[cfg(windows)]
+    pub fn space(path: &Path) -> io::Result<(u64, u64)> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        // SAFETY: `wide` 以 0 结尾，三个输出指针指向有效的局部变量。
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((total, avail))
+    }
+}
+use sys::{Private, device_of, sync_dir};
 
 fn default_limits() -> Limits {
     Limits {
@@ -109,7 +188,7 @@ fn make_dir(path: &Path) -> io::Result<()> {
         cur = p.parent();
     }
     for p in missing.iter().rev() {
-        match DirBuilder::new().mode(DIR_MODE).create(p) {
+        match DirBuilder::new().private().create(p) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -123,10 +202,6 @@ fn make_dir(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn sync_dir(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
 }
 
 impl Driver for LocalDirDriver {
@@ -169,7 +244,7 @@ fn probe_writable(root: &Path) -> io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(FILE_MODE)
+            .private()
             .open(&a)?;
         f.write_all(b"probe")?;
         f.sync_all()?;
@@ -212,7 +287,7 @@ impl LocalStore {
             .write(true)
             .create(true)
             .truncate(false)
-            .mode(FILE_MODE)
+            .private()
             .open(p.path.join(".lock"))
             .map_err(|e| classify(&e))?;
         match lock.try_lock() {
@@ -228,7 +303,7 @@ impl LocalStore {
             root: p.path,
             limits: p.limits,
             link: p.link,
-            device: meta.dev(),
+            device: device_of(&meta),
             inner: Mutex::new(Inner {
                 lock: Some(lock),
                 expected: None,
@@ -273,7 +348,7 @@ impl LocalStore {
             return Err(StorageError::Unavailable);
         }
         let meta = fs::metadata(&self.root).map_err(|e| classify(&e))?;
-        if meta.dev() != self.device {
+        if device_of(&meta) != self.device {
             // 设备变了：重新核对标记，和接入时一致才继续。
             let now = self.read_identity()?;
             if inner.expected.is_none() || now != inner.expected {
@@ -300,7 +375,7 @@ impl ObjectStore for LocalStore {
             let mut f = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(FILE_MODE)
+                .private()
                 .open(&tmp)?;
             f.write_all(data)?;
             f.sync_all()
@@ -374,10 +449,10 @@ impl ObjectStore for LocalStore {
 
     fn stat(&self) -> Result<Stat, StorageError> {
         self.guard()?;
-        let s = rustix::fs::statvfs(&self.root).map_err(|e| classify(&io::Error::from(e)))?;
+        let (total, free) = sys::space(&self.root).map_err(|e| classify(&e))?;
         Ok(Stat {
-            total: Some(s.f_blocks.saturating_mul(s.f_frsize)),
-            free: Some(s.f_bavail.saturating_mul(s.f_frsize)),
+            total: Some(total),
+            free: Some(free),
         })
     }
 
@@ -401,7 +476,7 @@ impl ObjectStore for LocalStore {
         let mut f = match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(FILE_MODE)
+            .private()
             .open(self.marker())
         {
             Ok(f) => f,
@@ -442,7 +517,6 @@ impl LocalStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     fn oid(n: u8) -> ObjectId {
@@ -476,8 +550,10 @@ mod tests {
         let name = hex(&[0xab; 16]);
         let path = dir.path().join("objects").join("ab").join(&name);
         assert!(path.is_file(), "{path:?}");
+        #[cfg(unix)]
         assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions())
+                & 0o777,
             0o600
         );
         // 写完之后 incoming 里不留文件。
@@ -559,6 +635,8 @@ mod tests {
         assert!(!leftover.exists());
     }
 
+    // Windows 不允许改名正被占用的目录，也拿不到设备号。
+    #[cfg(unix)]
     #[test]
     fn a_vanished_directory_is_unavailable_not_missing() {
         let (dir, s) = fresh();

@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! 真实挂载：需要 /dev/fuse 和 fusermount3，没有就跳过。
 
 use std::path::Path;

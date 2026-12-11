@@ -8,7 +8,12 @@ publish.workspace = true
 crc32fast = "1.5.6"
 getrandom = "0.4.4"
 rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
+
+[target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 proptest = "1.12.0"
