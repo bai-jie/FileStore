@@ -22,9 +22,8 @@ export function Files({ path, setPath, notify }: { path: string; setPath: (p: st
   const del = async (e: Entry) => {
     const p = join(e.name)
     if (e.kind === 'dir') {
-      const typed = await ask.prompt(`将递归删除目录 ${p} 及其中所有内容，无法恢复。\n请输入目录名确认：`)
+      const typed = await ask.prompt(`将递归删除目录 ${p} 及其中所有内容，无法恢复。\n请输入目录名确认：`, { match: e.name, danger: true })
       if (typed === null) return
-      if (typed !== e.name) return notify('输入与目录名不符，没有删除', true)
       return run(() => post('/api/delete', { path: p, recursive: 1 }), '已删除')
     }
     if (await ask.confirm(`删除文件 ${p}？无法恢复。`, { danger: true })) run(() => post('/api/delete', { path: p }), '已删除')
@@ -68,7 +67,7 @@ export function Files({ path, setPath, notify }: { path: string; setPath: (p: st
       <div className="row">
         <button
           onClick={async () => {
-            const n = await ask.prompt('新目录名')
+            const n = await ask.prompt('新目录名', { required: true })
             if (n) run(() => post('/api/mkdir', { path: join(n) }), '已创建')
           }}
         >
@@ -101,7 +100,7 @@ export function Files({ path, setPath, notify }: { path: string; setPath: (p: st
               <td>
                 <button
                   onClick={async () => {
-                    const n = await ask.prompt('改名为（完整路径）', { value: join(e.name) })
+                    const n = await ask.prompt('改名为（完整路径）', { value: join(e.name), required: true })
                     if (n && n !== join(e.name)) run(() => post('/api/rename', { from: join(e.name), to: n }), '已改名')
                   }}
                 >

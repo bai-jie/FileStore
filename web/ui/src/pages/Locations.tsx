@@ -31,9 +31,9 @@ export function Locations({ notify }: { notify: Notify }) {
           ? `注意：有 ${l.only_copy} 个 object 只有这里一份，移除后它们的数据读不到。\n`
           : '') +
         '请输入名称确认：',
+      { match: l.name, danger: true },
     )
     if (typed === null) return
-    if (typed !== l.name) return notify('输入与名称不符，没有移除', true)
     const strict = l.intent === 'enabled' || l.intent === 'read-only' || l.replicas > 0 || l.pending_deletes > 0
     let force = false
     if (strict) {

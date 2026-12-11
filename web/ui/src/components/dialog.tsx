@@ -7,6 +7,10 @@ interface Req {
   danger?: boolean
   value?: string
   label?: string
+  /** 输入必须与它完全一致才能确定（用于“输入名称确认”）。 */
+  match?: string
+  /** 不允许留空。 */
+  required?: boolean
   resolve: (v: string | boolean | null) => void
 }
 
@@ -15,7 +19,7 @@ let show: ((r: Req) => void) | undefined
 export const ask = {
   confirm: (text: string, o: { danger?: boolean } = {}) =>
     new Promise<boolean>((resolve) => show?.({ text, kind: 'confirm', ...o, resolve: (v) => resolve(v === true) })),
-  prompt: (text: string, o: { value?: string; label?: string } = {}) =>
+  prompt: (text: string, o: { value?: string; label?: string; match?: string; required?: boolean; danger?: boolean } = {}) =>
     new Promise<string | null>((resolve) =>
       show?.({ text, kind: 'prompt', ...o, resolve: (v) => resolve(typeof v === 'string' ? v : null) }),
     ),
@@ -40,7 +44,8 @@ export function DialogHost() {
     req.resolve(v)
     setReq(undefined)
   }
-  const ok = () => close(req.kind === 'prompt' ? text : true)
+  const valid = req.kind === 'confirm' || (req.match !== undefined ? text === req.match : !req.required || text.trim() !== '')
+  const ok = () => valid && close(req.kind === 'prompt' ? text : true)
   return (
     <div className="modal" onClick={() => close(null)}>
       <div
@@ -53,11 +58,11 @@ export function DialogHost() {
       >
         <p className="pre">{req.text}</p>
         {req.kind === 'prompt' && (
-          <input ref={input} className="full" aria-label={req.label ?? req.text} value={text} onChange={(e) => setText(e.target.value)} />
+          <input ref={input} className="full" placeholder={req.match !== undefined ? `输入 ${req.match}` : undefined} aria-label={req.label ?? req.text} value={text} onChange={(e) => setText(e.target.value)} />
         )}
         <div className="row end">
           <button onClick={() => close(null)}>取消</button>
-          <button className={req.danger ? 'primary danger' : 'primary'} onClick={ok}>确定</button>
+          <button className={req.danger ? 'primary danger' : 'primary'} disabled={!valid} onClick={ok}>确定</button>
         </div>
       </div>
     </div>
