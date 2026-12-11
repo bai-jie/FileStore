@@ -349,3 +349,165 @@ fn one_running_service_hosts_several_mounts_at_once() {
     assert!(!is_mounted(&m3));
     assert_eq!(run(&["file", "cat", "/a/y.txt"]).stdout, b"written via m1");
 }
+
+fn http(addr: &str, method: &str, path: &str, extra: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        c,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-Requested-With: filestore\r\nConnection: close\r\nContent-Length: 0\r\n{extra}\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    c.read_to_string(&mut reply).unwrap();
+    let code = reply[9..12].parse().unwrap();
+    let body = reply.split_once("\r\n\r\n").map_or("", |x| x.1).to_string();
+    (code, body)
+}
+
+/// 网页接口：挂载、卸载、列表和服务器目录浏览；设置了登录后，没有认证的请求被拒绝。
+#[test]
+fn the_web_api_manages_mounts_and_browses_directories() {
+    use std::io::{BufRead, BufReader};
+    if !fuse_available() {
+        eprintln!("没有 FUSE，跳过");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "4096"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    cli(&db, &["file", "mkdir", "/docs"]);
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env("FILESTORE_AUTH", "me:secret")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(serve.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0);
+        if let Some(r) = l.strip_prefix("网页界面：http://") {
+            break r.trim().trim_end_matches('/').to_string();
+        }
+    };
+    std::thread::spawn(move || for _ in lines.lines() {});
+    struct Stop(Child);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = Command::new("kill")
+                .args(["-INT", &self.0.id().to_string()])
+                .status();
+            let start = Instant::now();
+            while self.0.try_wait().ok().flatten().is_none() {
+                if start.elapsed() > Duration::from_secs(10) {
+                    let _ = self.0.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let _stop = Stop(serve);
+    let auth = "Authorization: Basic bWU6c2VjcmV0\r\n"; // me:secret
+
+    // 设置了登录：没有认证的请求被拒绝。
+    assert_eq!(http(&addr, "GET", "/api/mounts", "").0, 401);
+    assert_eq!(http(&addr, "GET", "/api/browse", "").0, 401);
+    let (c, body) = http(&addr, "GET", "/api/mounts", auth);
+    assert_eq!(c, 200, "{body}");
+    assert!(
+        body.contains("\"supported\":true") && body.contains("\"allowed\":true"),
+        "{body}"
+    );
+    assert!(body.contains("\"mounts\":[]"), "{body}");
+
+    // 浏览：列出子目录，不列文件和隐藏目录；能新建目录。
+    let root = dir.path().display().to_string();
+    std::fs::create_dir(dir.path().join(".hidden")).unwrap();
+    std::fs::write(dir.path().join("afile"), b"x").unwrap();
+    let (c, body) = http(&addr, "GET", &format!("/api/browse?path={root}"), auth);
+    assert_eq!(c, 200, "{body}");
+    assert!(
+        body.contains("\"disk\"") && !body.contains("afile") && !body.contains(".hidden"),
+        "{body}"
+    );
+    assert_eq!(http(&addr, "GET", "/api/browse?path=relative", auth).0, 400);
+    let m1 = dir.path().join("m1");
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            &format!("/api/browse/mkdir?path={root}&name=m1"),
+            auth
+        )
+        .0,
+        200
+    );
+    assert!(m1.is_dir());
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            &format!("/api/browse/mkdir?path={root}&name=..%2Fx"),
+            auth
+        )
+        .0,
+        400
+    );
+
+    // 挂载一个子目录、只读；列表里出现；卸载后消失。
+    let q = format!(
+        "/api/mounts/mount?mountpoint={}&subtree=/docs&read_only=1",
+        m1.display()
+    );
+    let (c, body) = http(&addr, "POST", &q, auth);
+    assert_eq!(c, 200, "{body}");
+    assert!(is_mounted(&m1));
+    let (_, body) = http(&addr, "GET", "/api/mounts", auth);
+    assert!(
+        body.contains("/docs") && body.contains("\"read_only\":true"),
+        "{body}"
+    );
+    // 同一个目录不能挂两次；不存在的子树被拒绝；缺少认证头的变更请求被拒绝。
+    assert_eq!(http(&addr, "POST", &q, auth).0, 409);
+    let bad = format!(
+        "/api/mounts/mount?mountpoint={}&subtree=/nope",
+        dir.path().join("m2").display()
+    );
+    std::fs::create_dir(dir.path().join("m2")).unwrap();
+    assert_eq!(http(&addr, "POST", &bad, auth).0, 409);
+    assert_eq!(http(&addr, "POST", &q, "").0, 401);
+    // 挂载点不是空目录被拒绝（挂上去会盖住里面原来的东西）。
+    std::fs::write(dir.path().join("m2").join("keep"), b"x").unwrap();
+    let full = format!(
+        "/api/mounts/mount?mountpoint={}",
+        dir.path().join("m2").display()
+    );
+    let (c, body) = http(&addr, "POST", &full, auth);
+    assert_eq!(c, 409, "{body}");
+    assert!(body.contains("不是空目录"), "{body}");
+
+    let u = format!("/api/mounts/umount?mountpoint={}", m1.display());
+    assert_eq!(http(&addr, "POST", &u, auth).0, 200);
+    assert!(!is_mounted(&m1));
+    let (_, body) = http(&addr, "GET", "/api/mounts", auth);
+    assert!(body.contains("\"mounts\":[]"), "{body}");
+    assert_eq!(http(&addr, "POST", &u, auth).0, 409);
+}

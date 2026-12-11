@@ -1,12 +1,16 @@
 //! 网页界面的服务端：本地 HTTP + JSON 接口，页面内嵌在二进制里。
 //!
 //! 写操作（非 GET）要带 `X-Requested-With: filestore` 头。没有设置登录时，`Host`、`Origin`
-//! 必须是本机地址，防止别的网页借浏览器发请求。设置环境变量 `FILESTORE_AUTH=用户名:密码` 后，所有请求（界面、接口、
+//! 必须是本机地址，防止别的网页借浏览器发请求；会在服务器上做事的操作（挂载、浏览目录）
+//! 只接受来自本机的连接。设置环境变量 `FILESTORE_AUTH=用户名:密码` 后，所有请求（界面、接口、
 //! WebDAV）都要通过 HTTP Basic 认证，认证通过的请求可以从别处访问和管理。
 
 mod dav;
 mod http;
 mod json;
+mod mounts_api;
+
+pub use mounts_api::{MountControl, MountInfo};
 
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
@@ -40,6 +44,8 @@ pub struct Services {
     pub events: Arc<Mutex<Vec<String>>>,
     /// 元数据库文件的路径，界面里提醒用户备份。
     pub db_path: String,
+    /// 管理挂载的能力；没有就没有挂载功能。
+    pub mounts: Option<Arc<dyn MountControl>>,
 }
 
 pub struct Server {
@@ -360,6 +366,11 @@ fn route(svc: &Services, req: &mut Request) -> R {
             200,
             json::object(&[("needed", "false".into())]),
         )),
+        "/api/mounts" => mounts_api::mounts(svc, req),
+        "/api/mounts/mount" => mounts_api::mount(svc, req),
+        "/api/mounts/umount" => mounts_api::umount(svc, req),
+        "/api/browse" => mounts_api::browse(req),
+        "/api/browse/mkdir" => mounts_api::make_dir(req),
         "/api/location/usage" => {
             let o = locations::occupancy(&svc.meta, param(req, "name")?).map_err(fs_err)?;
             Ok(Response::json(

@@ -41,6 +41,10 @@ impl Mounts {
         }
     }
 
+    pub fn supported(&self) -> bool {
+        sys::SUPPORTED
+    }
+
     /// 去掉已经被外部卸载的挂载。
     fn prune(list: &mut Vec<Entry>) {
         // 刚挂上的几秒内不判断：有的系统挂载点要过一会儿才在系统里显示出来。
@@ -122,6 +126,37 @@ impl Mounts {
             }
         }
         failed
+    }
+}
+
+impl filestore_web::MountControl for Mounts {
+    fn supported(&self) -> bool {
+        Mounts::supported(self)
+    }
+
+    fn list(&self) -> Vec<filestore_web::MountInfo> {
+        Mounts::list(self)
+            .into_iter()
+            .map(|m| filestore_web::MountInfo {
+                mountpoint: m.mountpoint.display().to_string(),
+                subtree: m.subtree,
+                read_only: m.read_only,
+            })
+            .collect()
+    }
+
+    fn mount(
+        &self,
+        mountpoint: &str,
+        subtree: &str,
+        read_only: bool,
+        allow_other: bool,
+    ) -> Result<(), String> {
+        Mounts::mount(self, Path::new(mountpoint), subtree, read_only, allow_other)
+    }
+
+    fn umount(&self, mountpoint: &str) -> Result<(), String> {
+        Mounts::umount(self, Path::new(mountpoint))
     }
 }
 

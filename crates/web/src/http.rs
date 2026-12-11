@@ -14,6 +14,8 @@ pub struct Request {
     pub headers: HashMap<String, String>,
     pub body: Box<dyn Read>,
     pub body_len: u64,
+    /// 连接是不是来自本机。
+    pub peer_loopback: bool,
 }
 
 /// 大响应体边读边写：长度，和把内容写到连接里的函数。
@@ -138,6 +140,7 @@ pub fn read_request(stream: &TcpStream) -> Result<Request, u16> {
         headers,
         body: Box::new(r.take(body_len)),
         body_len,
+        peer_loopback: stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()),
     })
 }
 
