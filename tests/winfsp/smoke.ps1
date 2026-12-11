@@ -8,6 +8,8 @@ $db = "$work\fs.db"
 function Fs { & $Exe --db $db @args; if ($LASTEXITCODE -ne 0) { throw "filestore $args 失败" } }
 function Check($cond, $msg) { if (-not $cond) { throw "失败：$msg" } else { Write-Host "ok: $msg" } }
 function Annotate($text) { Write-Host ("::error::" + ($text -replace "`r?`n", " | ")) }
+# 任何位置的失败都输出成注解，再以非零退出。
+trap { Annotate ("失败：" + $_.Exception.Message + " @ 第 " + $_.InvocationInfo.ScriptLineNumber + " 行"); exit 1 }
 
 Fs fs create
 Fs location add d1 --driver local-dir -c "path=$work\disk"
