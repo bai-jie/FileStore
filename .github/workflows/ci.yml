@@ -15,14 +15,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      # actions/checkout（截至 v7.0.1）仍不支持 SHA-256 对象格式的仓库，手动检出。
-      - name: checkout
-        shell: bash
-        run: |
-          git init --object-format=sha256 .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "${GITHUB_REF}"
-          git checkout --detach FETCH_HEAD
+      - uses: actions/checkout@v7
       - uses: actions/cache@v6
         with:
           path: |
@@ -44,27 +37,13 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     steps:
-      # actions/checkout（截至 v7.0.1）仍不支持 SHA-256 对象格式的仓库，手动检出。
-      - name: checkout
-        shell: bash
-        run: |
-          git init --object-format=sha256 .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "${GITHUB_REF}"
-          git checkout --detach FETCH_HEAD
+      - uses: actions/checkout@v7
       - run: cargo test -p filestore-core -p filestore-web
 
   frontend:
     runs-on: ubuntu-latest
     steps:
-      # actions/checkout（截至 v7.0.1）仍不支持 SHA-256 对象格式的仓库，手动检出。
-      - name: checkout
-        shell: bash
-        run: |
-          git init --object-format=sha256 .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "${GITHUB_REF}"
-          git checkout --detach FETCH_HEAD
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*
