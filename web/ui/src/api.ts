@@ -6,6 +6,7 @@ export interface Status {
   locations_online: number
   capacity_total: number
   capacity_free: number
+  db_path: string
 }
 export interface Location {
   name: string

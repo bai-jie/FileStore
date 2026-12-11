@@ -37,6 +37,8 @@ pub struct Services {
     pub problems: Vec<(String, String)>,
     /// 界面里最近的后台事件（新的在后）。
     pub events: Arc<Mutex<Vec<String>>>,
+    /// 元数据库文件的路径，界面里提醒用户备份。
+    pub db_path: String,
 }
 
 pub struct Server {
@@ -68,18 +70,33 @@ pub fn serve(svc: Arc<Services>, addr: &str) -> std::io::Result<Server> {
     spawn(addr, Arc::new(move |req| handle(&svc, req)))
 }
 
-/// 创建文件系统的回调：参数是 tile 大小（字节）。
-pub type CreateFn = Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>;
+/// 创建文件系统的回调：参数是 tile 大小（字节）和用户在页面上改过的元数据库路径。
+pub type CreateFn = Arc<dyn Fn(u64, Option<String>) -> Result<(), String> + Send + Sync>;
+
+/// 监听地址是不是本机：只有本机的页面才允许改元数据库的路径。
+fn listen_is_loopback(addr: &str) -> bool {
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    let host = host.trim_matches(['[', ']']);
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
 
 /// 还没有文件系统时的服务：只有一个创建页面。`create` 成功后由调用方停掉它，
 /// 换成正常的服务；页面会一直等到正常的服务起来再刷新。
-pub fn serve_setup(addr: &str, create: CreateFn) -> std::io::Result<Server> {
-    spawn(addr, Arc::new(move |req| handle_setup(&create, req)))
+/// `db_path` 是默认的元数据库路径，页面上显示它。
+pub fn serve_setup(addr: &str, db_path: String, create: CreateFn) -> std::io::Result<Server> {
+    let can_choose = listen_is_loopback(addr);
+    spawn(
+        addr,
+        Arc::new(move |req| handle_setup(&create, &db_path, can_choose, req)),
+    )
 }
 
 pub const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
 
-fn handle_setup(create: &CreateFn, req: Request) -> Response {
+fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request) -> Response {
     if let Some(r) = guard(&req) {
         return r;
     }
@@ -90,6 +107,8 @@ fn handle_setup(create: &CreateFn, req: Request) -> Response {
             json::object(&[
                 ("needed", "true".into()),
                 ("default_tile_size", DEFAULT_TILE_SIZE.to_string()),
+                ("db_path", json::string(db_path)),
+                ("can_choose_path", can_choose.to_string()),
             ]),
         ),
         ("POST", "/api/setup/create") => {
@@ -101,7 +120,11 @@ fn handle_setup(create: &CreateFn, req: Request) -> Response {
                 Ok(_) => return Response::error(400, "tile 大小必须是正整数"),
                 Err((c, m)) => return Response::error(c, &m),
             };
-            match create(tile) {
+            let path = param(&req, "path").ok().filter(|p| !p.is_empty());
+            if path.is_some() && !can_choose {
+                return Response::error(403, "服务没有监听在本机地址，不能在页面上改路径");
+            }
+            match create(tile, path.map(str::to_string)) {
                 Ok(()) => ok(),
                 Err(e) => Response::error(500, &e),
             }
@@ -700,6 +723,7 @@ fn status(svc: &Services) -> Response {
             ("capacity_total", total.to_string()),
             ("capacity_free", free.to_string()),
             ("root", ROOT.to_string()),
+            ("db_path", json::string(&svc.db_path)),
         ]),
     )
 }

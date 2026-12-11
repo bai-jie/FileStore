@@ -23,7 +23,7 @@ const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
 #[derive(Parser)]
 #[command(name = "filestore", about = "多存储位置的虚拟文件存储")]
 struct Cli {
-    /// 元数据库的路径，也就是文件系统的标识
+    /// 元数据库的路径，也就是文件系统的标识；不指定时用各平台的默认位置
     #[arg(long, env = "FILESTORE_DB", global = true)]
     db: Option<PathBuf>,
     #[command(subcommand)]
@@ -192,6 +192,12 @@ type Failure = String;
 
 /// 新建元数据库并定下 tile 大小，根目录属于当前用户（元数据库文件的属主）。
 fn create_fs(db: &std::path::Path, tile_size: u64) -> Result<(), Failure> {
+    if db.exists() {
+        return Err(format!("{} 已经存在", db.display()));
+    }
+    if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}：{e}", parent.display()))?;
+    }
     let meta = Meta::open(db).map_err(|e| e.to_string())?;
     meta.init_tile_size(tile_size).map_err(|e| e.to_string())?;
     let owner = std::fs::metadata(db).map_err(|e| e.to_string())?;
@@ -236,6 +242,10 @@ impl Daemon {
 /// 启动后台维护，可选地启动网页界面。
 fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
     use filestore_core::maintenance::Event;
+    eprintln!(
+        "元数据库：{}（记录文件名、目录和文件在哪些存储位置，请定期备份：fs backup）",
+        o.db_path.display()
+    );
     let fs = Arc::new(
         filestore_core::naming::Fs::new(o.meta.clone(), o.layer.clone(), Arc::new(SystemClock))
             .map_err(|e| e.to_string())?,
@@ -281,6 +291,7 @@ fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
                 live: o.live.clone(),
                 problems: o.attached.problems.clone(),
                 events,
+                db_path: o.db_path.display().to_string(),
             });
             let server = filestore_web::serve(svc, addr).map_err(|e| format!("{addr}：{e}"))?;
             eprintln!("网页界面：http://{}/", server.addr);
@@ -297,6 +308,8 @@ fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
 }
 
 struct Opened {
+    /// 元数据库文件的路径。
+    db_path: PathBuf,
     meta: Arc<Meta>,
     layer: Arc<DataLayer>,
     attached: locations::Attached,
@@ -329,6 +342,7 @@ fn open_all(db: &Option<PathBuf>) -> Result<Opened, Failure> {
     .with_policy(Arc::new(StoredPolicy(meta.clone())))
     .with_locations(live.clone());
     Ok(Opened {
+        db_path: db.clone().unwrap_or_default(),
         meta,
         layer: Arc::new(layer),
         attached,
@@ -546,13 +560,28 @@ fn run(cli: Cli) -> Result<(), Failure> {
             })
             .map_err(|e| e.to_string())?;
             // 数据库还不存在：先只提供一个创建页面，创建完成后换成正常的服务。
-            if let Some(path) = cli.db.clone().filter(|p| !p.exists()) {
+            let mut db = cli.db.clone();
+            if let Some(path) = db.clone().filter(|p| !p.exists()) {
                 let created = tx.clone();
-                let target = path.clone();
+                let chosen = Arc::new(std::sync::Mutex::new(path.clone()));
+                let result = chosen.clone();
+                let default = path.clone();
                 let setup = filestore_web::serve_setup(
                     &listen,
-                    Arc::new(move |tile| {
+                    path.display().to_string(),
+                    Arc::new(move |tile, custom| {
+                        let target = match custom {
+                            Some(p) => {
+                                let p = PathBuf::from(p);
+                                if !p.is_absolute() {
+                                    return Err("路径要写成绝对路径".into());
+                                }
+                                p
+                            }
+                            None => default.clone(),
+                        };
                         create_fs(&target, tile)?;
+                        *result.lock().unwrap() = target;
                         let _ = created.send(Msg::Created);
                         Ok(())
                     }),
@@ -567,8 +596,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     Ok(Msg::Created) => setup.stop(),
                     _ => return Ok(()),
                 }
+                db = Some(chosen.lock().unwrap().clone());
             }
-            let daemon = start_daemon(open_all(&cli.db)?, Some(&listen))?;
+            let daemon = start_daemon(open_all(&db)?, Some(&listen))?;
             let _ = rx.recv();
             daemon.fs.flush_all();
             daemon.stop();
@@ -775,8 +805,31 @@ fn blob(layer: &DataLayer, cmd: BlobCommand) -> Result<(), Failure> {
     Ok(())
 }
 
+/// 没有用 `--db` 或环境变量指定时的元数据库位置：各平台放应用数据的目录。
+fn default_db_path() -> Option<PathBuf> {
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    #[cfg(windows)]
+    let dir = var("APPDATA").map(|d| d.join("FileStore"));
+    #[cfg(target_os = "macos")]
+    let dir = var("HOME").map(|h| h.join("Library/Application Support/FileStore"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let dir = var("XDG_DATA_HOME")
+        .filter(|d| d.is_absolute())
+        .or_else(|| var("HOME").map(|h| h.join(".local/share")))
+        .map(|d| d.join("filestore"));
+    dir.map(|d| d.join("fs.db"))
+}
+
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let mut cli = Cli::parse();
+    if cli.db.is_none() {
+        cli.db = default_db_path();
+    }
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("错误：{msg}");

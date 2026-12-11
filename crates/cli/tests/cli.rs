@@ -499,3 +499,30 @@ fn maintain_status_points_at_what_needs_doing() {
     let s = ok(&db, &["maintain", "status"], None);
     assert!(s.contains("没有待处理的事"), "{s}");
 }
+
+/// 不带 --db 时用各平台的默认位置；只有创建命令会建出它。
+#[cfg(target_os = "linux")]
+#[test]
+fn default_database_location_is_used_without_db() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .args(args)
+            .env("HOME", home.path())
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("FILESTORE_DB")
+            .output()
+            .unwrap()
+    };
+    let default = home.path().join(".local/share/filestore/fs.db");
+    // 其他命令不会悄悄建出一个空文件系统。
+    let out = run(&["fs", "info"]);
+    assert!(!out.status.success());
+    assert!(!default.exists());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("先用 fs create"));
+    assert!(run(&["fs", "create"]).status.success());
+    assert!(default.exists());
+    assert!(run(&["fs", "info"]).status.success());
+    // 已经存在就不再创建。
+    assert!(!run(&["fs", "create"]).status.success());
+}

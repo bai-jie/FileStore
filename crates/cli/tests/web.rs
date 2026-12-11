@@ -313,7 +313,12 @@ fn serve_without_a_filesystem_offers_creating_one() {
 
     let (c, body) = http(&addr, "GET", "/api/setup", &[], b"");
     assert_eq!(c, 200);
-    assert!(String::from_utf8(body).unwrap().contains("\"needed\":true"));
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.contains("\"needed\":true"), "{body}");
+    assert!(
+        body.contains("\"can_choose_path\":true") && body.contains("fresh.db"),
+        "{body}"
+    );
     assert_eq!(http(&addr, "GET", "/", &[], b"").0, 200);
     // 创建之前其他接口都不可用，创建本身要带防跨站头、参数要合法。
     assert_eq!(http(&addr, "GET", "/api/status", &[], b"").0, 503);
@@ -327,6 +332,26 @@ fn serve_without_a_filesystem_offers_creating_one() {
     );
     assert!(!db.exists());
 
+    // 路径要写成绝对路径；已存在的文件不会被覆盖。
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/setup/create?tile_size=4096&path=rel.db",
+            &[X],
+            b""
+        )
+        .0,
+        500
+    );
+    let existing = dir.path().join("existing.db");
+    std::fs::write(&existing, b"x").unwrap();
+    let target = format!(
+        "/api/setup/create?tile_size=4096&path={}",
+        existing.display()
+    );
+    assert_eq!(http(&addr, "POST", &target, &[X], b"").0, 500);
+    assert_eq!(std::fs::read(&existing).unwrap(), b"x");
     assert_eq!(
         http(&addr, "POST", "/api/setup/create?tile_size=4096", &[X], b"").0,
         200
