@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, post, size, type Location } from '../api'
+import { ask } from '../components/dialog'
 import { DirPicker } from '../components/DirPicker'
 import { useLoad, type Notify } from '../common'
 
@@ -14,7 +15,7 @@ export function Locations({ notify }: { notify: Notify }) {
         : intent === 'draining'
           ? `排空 ${l.name}：系统会把它上面的数据按放置要求搬到别处，并不再往里写新数据。继续？`
           : null
-    if (warn && !confirm(warn)) return
+    if (warn && !(await ask.confirm(warn, { danger: true }))) return
     try {
       await post('/api/location/intent', { name: l.name, intent })
       notify(`${l.name} 的意图已设为 ${INTENT_LABEL[intent]}`)
@@ -24,7 +25,7 @@ export function Locations({ notify }: { notify: Notify }) {
     reload()
   }
   const remove = async (l: Location) => {
-    const typed = prompt(
+    const typed = await ask.prompt(
       `移除存储位置 ${l.name} 的记录（里面的文件不会被删除）。\n` +
         (l.only_copy > 0
           ? `注意：有 ${l.only_copy} 个 object 只有这里一份，移除后它们的数据读不到。\n`
@@ -36,7 +37,7 @@ export function Locations({ notify }: { notify: Notify }) {
     const strict = l.intent === 'enabled' || l.intent === 'read-only' || l.replicas > 0 || l.pending_deletes > 0
     let force = false
     if (strict) {
-      if (!confirm(`${l.name} 还在使用中或还没排空。强制移除会丢掉这里的副本记录。确定？`)) return
+      if (!(await ask.confirm(`${l.name} 还在使用中或还没排空。强制移除会丢掉这里的副本记录。确定？`, { danger: true }))) return
       force = true
     }
     try {
@@ -51,7 +52,7 @@ export function Locations({ notify }: { notify: Notify }) {
     const cur = Object.entries(l.tags)
       .map(([k, v]) => `${k}=${v}`)
       .join(',')
-    const next = prompt('标签（键=值，逗号分隔；留空清除）', cur)
+    const next = await ask.prompt('标签（键=值，逗号分隔；留空清除）', { value: cur })
     if (next === null) return
     try {
       await post('/api/location/tags', { name: l.name, tags: next })
@@ -78,10 +79,14 @@ export function Locations({ notify }: { notify: Notify }) {
             <tr key={l.name}>
               <td>{l.name}</td>
               <td>{l.driver}</td>
-              <td className={l.attached && l.online ? 'good' : 'bad'}>
-                {!l.attached ? '没有接入' : l.online ? '在线' : '离线'}
+              <td>
+                <span className={'badge ' + (l.attached && l.online ? 'good' : 'bad')}>
+                  {!l.attached ? '没有接入' : l.online ? '在线' : '离线'}
+                </span>
               </td>
-              <td>{INTENT_LABEL[l.intent]}</td>
+              <td>
+                <span className={'badge' + (l.intent === 'enabled' ? '' : ' warn')}>{INTENT_LABEL[l.intent]}</span>
+              </td>
               <td>
                 {Object.entries(l.tags)
                   .map(([k, v]) => `${k}=${v}`)
@@ -183,11 +188,12 @@ function AddLocation({ notify, done }: { notify: Notify; done: () => void }) {
             rows={3}
           />
         )}
-        <button disabled={!name || !chosen || (byPath && !path)} onClick={submit}>添加</button>
+        <button className="primary" disabled={!name || !chosen || (byPath && !path)} onClick={submit}>添加</button>
       </div>
       {hint && <p className="muted">{hint}</p>}
       {picking && (
         <DirPicker
+          title="选择存放文件内容的目录"
           start={path.startsWith('/') ? path : ''}
           notify={notify}
           onClose={() => setPicking(false)}
@@ -225,7 +231,7 @@ function PolicyPanel({ notify }: { notify: Notify }) {
   if (!f) return null
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value })
   const save = async () => {
-    if (f.write && !confirm('写缓存让写入先只落在缓存位置，持久副本之后才补齐；在补齐之前数据没有持久保障。继续？')) return
+    if (f.write && !(await ask.confirm('写缓存让写入先只落在缓存位置，持久副本之后才补齐；在补齐之前数据没有持久保障。继续？', { danger: true }))) return
     try {
       await post('/api/policy', {
         copies: f.copies,
@@ -243,15 +249,33 @@ function PolicyPanel({ notify }: { notify: Notify }) {
   return (
     <>
       <h3>放置策略</h3>
-      <div className="row">
-        <label>每个 object 存几份 <input size={3} value={f.copies} onChange={set('copies')} /></label>
-        <label>分散标签 <input size={10} value={f.spread} onChange={set('spread')} placeholder="例如 disk" /></label>
-      </div>
-      <div className="row">
-        <label>读缓存位置 <input size={14} value={f.read} onChange={set('read')} placeholder="标签=值，留空不用" /></label>
-        <label>写缓存位置 <input size={14} value={f.write} onChange={set('write')} placeholder="标签=值，留空不用" /></label>
-        <label>缓存有效期（秒） <input size={9} value={f.ttl} onChange={set('ttl')} /></label>
-        <button onClick={save}>保存</button>
+      <div className="form">
+        <label>
+          每个 object 存几份
+          <input value={f.copies} onChange={set('copies')} />
+          <small>2 份以上，一块盘坏了数据还在</small>
+        </label>
+        <label>
+          分散标签
+          <input value={f.spread} onChange={set('spread')} placeholder="例如 disk" />
+          <small>副本尽量放在这个标签值不同的存储位置</small>
+        </label>
+        <label>
+          读缓存位置
+          <input value={f.read} onChange={set('read')} placeholder="标签=值，留空不用" />
+          <small>读过的数据在这里留一份缓存副本</small>
+        </label>
+        <label>
+          写缓存位置
+          <input value={f.write} onChange={set('write')} placeholder="标签=值，留空不用" />
+          <small>新写入先落在这里，之后再补齐持久副本</small>
+        </label>
+        <label>
+          缓存有效期（秒）
+          <input value={f.ttl} onChange={set('ttl')} />
+          <small>604800 秒是 7 天</small>
+        </label>
+        <div className="actions"><button className="primary" onClick={save}>保存策略</button></div>
       </div>
     </>
   )

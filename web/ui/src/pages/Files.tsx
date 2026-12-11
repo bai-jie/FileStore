@@ -1,11 +1,14 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, post, size, type Entry, type Listing } from '../api'
+import { FileIcon, FolderIcon } from '../components/icons'
+import { ask } from '../components/dialog'
 import { useLoad, type Notify } from '../common'
 
 export function Files({ path, setPath, notify }: { path: string; setPath: (p: string) => void; notify: Notify }) {
   const { data, error, reload } = useLoad(() => api<Listing>('/api/ls?' + new URLSearchParams({ path })), undefined)
   useEffect(reload, [path, reload])
   const file = useRef<HTMLInputElement>(null)
+  const [picked, setPicked] = useState('')
   const join = (n: string) => (path === '/' ? '' : path) + '/' + n
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     try {
@@ -16,15 +19,15 @@ export function Files({ path, setPath, notify }: { path: string; setPath: (p: st
     }
     reload()
   }
-  const del = (e: Entry) => {
+  const del = async (e: Entry) => {
     const p = join(e.name)
     if (e.kind === 'dir') {
-      const typed = prompt(`将递归删除目录 ${p} 及其中所有内容，无法恢复。\n请输入目录名确认：`)
+      const typed = await ask.prompt(`将递归删除目录 ${p} 及其中所有内容，无法恢复。\n请输入目录名确认：`)
       if (typed === null) return
       if (typed !== e.name) return notify('输入与目录名不符，没有删除', true)
       return run(() => post('/api/delete', { path: p, recursive: 1 }), '已删除')
     }
-    if (confirm(`删除文件 ${p}？无法恢复。`)) run(() => post('/api/delete', { path: p }), '已删除')
+    if (await ask.confirm(`删除文件 ${p}？无法恢复。`, { danger: true })) run(() => post('/api/delete', { path: p }), '已删除')
   }
   const upload = async () => {
     const f = file.current?.files?.[0]
@@ -33,9 +36,11 @@ export function Files({ path, setPath, notify }: { path: string; setPath: (p: st
     try {
       await post('/api/upload', { path: p }, f)
       notify('已上传')
+      setPicked('')
+      if (file.current) file.current.value = ''
     } catch (e) {
       const msg = (e as Error).message
-      if (msg.startsWith('已存在') && confirm(`${p} 已存在，覆盖？`)) {
+      if (msg.startsWith('已存在') && (await ask.confirm(`${p} 已存在，覆盖？`))) {
         await run(() => post('/api/upload', { path: p, overwrite: 1 }, f), '已覆盖')
         return
       }
@@ -51,26 +56,29 @@ export function Files({ path, setPath, notify }: { path: string; setPath: (p: st
   )
   return (
     <>
-      <div className="row">
-        <a className="l" onClick={() => setPath('/')}>根</a>
+      <div className="crumbs">
+        <a className="l" onClick={() => setPath('/')}>全部文件</a>
         {parts.map((p, i) => (
           <span key={i}>
-            {' / '}
+            {'›'}
             <a className="l" onClick={() => setPath('/' + parts.slice(0, i + 1).join('/'))}>{p}</a>
           </span>
         ))}
       </div>
       <div className="row">
         <button
-          onClick={() => {
-            const n = prompt('新目录名')
+          onClick={async () => {
+            const n = await ask.prompt('新目录名')
             if (n) run(() => post('/api/mkdir', { path: join(n) }), '已创建')
           }}
         >
           新建目录
         </button>
-        <input type="file" ref={file} />
-        <button onClick={upload}>上传</button>
+        <label className="drop">
+          <span className="pick">{picked || '选择要上传的文件…'}</span>
+          <input type="file" ref={file} onChange={() => setPicked(file.current?.files?.[0]?.name ?? '')} />
+        </label>
+        <button className="primary" disabled={!picked} onClick={upload}>上传</button>
       </div>
       <table>
         <thead>
@@ -81,9 +89,9 @@ export function Files({ path, setPath, notify }: { path: string; setPath: (p: st
             <tr key={e.name}>
               <td>
                 {e.kind === 'dir' ? (
-                  <a className="l" onClick={() => setPath(join(e.name))}>{e.name}/</a>
+                  <a className="l" onClick={() => setPath(join(e.name))}><FolderIcon />{e.name}</a>
                 ) : e.kind === 'file' ? (
-                  <a className="l" href={'/api/download?' + new URLSearchParams({ path: join(e.name) })}>{e.name}</a>
+                  <a className="l" href={'/api/download?' + new URLSearchParams({ path: join(e.name) })}><FileIcon />{e.name}</a>
                 ) : (
                   e.name + ' →'
                 )}
@@ -92,8 +100,8 @@ export function Files({ path, setPath, notify }: { path: string; setPath: (p: st
               <td>{new Date(Number(e.mtime)).toLocaleString('zh-CN', { hour12: false })}</td>
               <td>
                 <button
-                  onClick={() => {
-                    const n = prompt('改名为（完整路径）', join(e.name))
+                  onClick={async () => {
+                    const n = await ask.prompt('改名为（完整路径）', { value: join(e.name) })
                     if (n && n !== join(e.name)) run(() => post('/api/rename', { from: join(e.name), to: n }), '已改名')
                   }}
                 >

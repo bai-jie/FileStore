@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from './api'
+import { DialogHost } from './components/dialog'
 import { NAMES, type Notify, type Page } from './common'
 import { Files } from './pages/Files'
 import { Locations } from './pages/Locations'
@@ -37,6 +38,7 @@ function Main() {
         {page === 'mounts' && <Mounts notify={notify} />}
         {page === 'tasks' && <Tasks notify={notify} />}
       </main>
+      <DialogHost />
       {toast && <div className={'toast' + (toast.bad ? ' bad' : '')}>{toast.text}</div>}
     </>
   )

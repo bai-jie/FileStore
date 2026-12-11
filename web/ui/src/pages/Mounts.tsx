@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { api, post, type MountsInfo } from '../api'
+import { ask } from '../components/dialog'
 import { DirPicker } from '../components/DirPicker'
 import { useLoad, type Notify } from '../common'
 
@@ -25,7 +26,7 @@ export function Mounts({ notify }: { notify: Notify }) {
     }
   }
   const umount = async (mp: string) => {
-    if (!confirm(`卸载 ${mp}？正在使用它的程序会出错。`)) return
+    if (!(await ask.confirm(`卸载 ${mp}？正在使用它的程序会出错。`, { danger: true }))) return
     try {
       await post('/api/mounts/umount', { mountpoint: mp })
       notify(`已卸载 ${mp}`)
@@ -92,12 +93,14 @@ export function Mounts({ notify }: { notify: Notify }) {
             )}
             <input placeholder="只挂载这个子目录，/ 是全部" value={subtree} onChange={(e) => setSubtree(e.target.value)} />
             <label><input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> 只读</label>
-            <button disabled={!mountpoint} onClick={mount}>挂载</button>
+            <button className="primary" disabled={!mountpoint} onClick={mount}>挂载</button>
           </div>
         </>
       )}
       {picking && (
         <DirPicker
+          title="选择挂载点"
+          emptyOnly
           start={mountpoint.startsWith('/') ? mountpoint.replace(/\/[^/]*$/, '') || '/' : ''}
           notify={notify}
           onClose={() => setPicking(false)}

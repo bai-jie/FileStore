@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { post } from '../api'
+import { ask } from '../components/dialog'
 import { type Notify } from '../common'
 
 const TASKS: { name: string; label: string; desc: string; warn?: string }[] = [
@@ -18,7 +19,7 @@ const TASKS: { name: string; label: string; desc: string; warn?: string }[] = [
 export function Tasks({ notify }: { notify: Notify }) {
   const [busy, setBusy] = useState<string>()
   const run = async (t: (typeof TASKS)[number]) => {
-    if (t.warn && !confirm(t.warn)) return
+    if (t.warn && !(await ask.confirm(t.warn, { danger: true }))) return
     setBusy(t.name)
     try {
       const r = await post<{ message: string }>('/api/maintain', { task: t.name })

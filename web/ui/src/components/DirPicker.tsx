@@ -1,9 +1,10 @@
 import { useState } from 'react'
+import { FolderIcon } from './icons'
 import { api, post, type Browse } from '../api'
 import { useLoad, type Notify } from '../common'
 
 /** 选服务器上的一个目录：服务端列出子目录，这里画选择框（浏览器自己的文件选择器拿不到真实路径）。 */
-export function DirPicker({ start, onPick, onClose, notify }: { start: string; onPick: (p: string) => void; onClose: () => void; notify: Notify }) {
+export function DirPicker({ title, emptyOnly, start, onPick, onClose, notify }: { title: string; emptyOnly?: boolean; start: string; onPick: (p: string) => void; onClose: () => void; notify: Notify }) {
   const [path, setPath] = useState(start)
   const [name, setName] = useState('')
   const dir = useLoad(() => api<Browse>('/api/browse?' + new URLSearchParams({ path })))
@@ -21,7 +22,8 @@ export function DirPicker({ start, onPick, onClose, notify }: { start: string; o
   return (
     <div className="modal" onClick={onClose}>
       <div className="modal-body" onClick={(e) => e.stopPropagation()}>
-        <h3>选择挂载点（在运行服务的这台机器上）</h3>
+        <h3>{title}</h3>
+        <p className="muted">列出的是运行服务的这台机器上的目录。</p>
         {dir.error && <p className="bad">{dir.error}</p>}
         {dir.data && (
           <>
@@ -33,7 +35,7 @@ export function DirPicker({ start, onPick, onClose, notify }: { start: string; o
               {dir.data.dirs.length === 0 && <span className="muted">没有子目录</span>}
               {dir.data.dirs.map((d) => (
                 <div key={d}>
-                  <a className="l" onClick={() => setPath(dir.data!.path ? join(dir.data!.path, d) : d)}>📁 {d}</a>
+                  <a className="l" onClick={() => setPath(dir.data!.path ? join(dir.data!.path, d) : d)}><FolderIcon />{d}</a>
                 </div>
               ))}
             </div>
@@ -43,11 +45,11 @@ export function DirPicker({ start, onPick, onClose, notify }: { start: string; o
                 <button disabled={!name} onClick={make}>新建</button>
               </div>
             )}
-            {dir.data.path && !dir.data.empty && <p className="warn">这个目录不是空的，挂上去会盖住里面原来的内容，所以不能选它。</p>}
+            {emptyOnly && dir.data.path && !dir.data.empty && <p className="warn">这个目录不是空的，挂上去会盖住里面原来的内容，所以不能选它。</p>}
           </>
         )}
-        <div className="row">
-          <button disabled={!dir.data?.path || !dir.data.empty} onClick={() => onPick(dir.data!.path)}>选择这个目录</button>
+        <div className="row end">
+          <button className="primary" disabled={!dir.data?.path || (emptyOnly && !dir.data.empty)} onClick={() => onPick(dir.data!.path)}>选择这个目录</button>
           <button onClick={onClose}>取消</button>
         </div>
       </div>
