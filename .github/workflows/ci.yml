@@ -30,8 +30,6 @@ jobs:
   other-platforms:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    # Windows 的本地目录驱动还没有移植，先只观察结果。
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:
