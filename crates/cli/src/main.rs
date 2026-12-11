@@ -262,24 +262,29 @@ impl DaemonLock {
         match f.try_lock() {
             Ok(()) => Ok(Self(f)),
             Err(std::fs::TryLockError::WouldBlock) => {
-                Err("另一个 serve 或 mount 已经在使用这个元数据库".into())
+                Err("另一个 serve、mount 或正在改动数据的命令正在使用这个元数据库".into())
             }
             Err(std::fs::TryLockError::Error(e)) => Err(format!("{}：{e}", path.display())),
         }
     }
 
-    /// 命令要改动文件和目录之前调用：有守护进程在运行就拒绝。
-    fn ensure_none_running(db: &std::path::Path) -> Result<(), Failure> {
-        let Ok(f) = std::fs::File::open(daemon_lock_path(db)) else {
-            return Ok(());
-        };
+    /// 命令要改动文件和目录之前调用：有守护进程在运行就拒绝。返回的锁要持有到命令结束，
+    /// 这样命令执行期间守护进程也起不来，不会出现“检查完才启动”的空档。
+    fn hold_while_modifying(db: &std::path::Path) -> Result<Option<std::fs::File>, Failure> {
+        if !db.exists() {
+            return Ok(None);
+        }
+        let path = daemon_lock_path(db);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("{}：{e}", path.display()))?;
         match f.try_lock_shared() {
-            Ok(()) => {
-                let _ = f.unlock();
-                Ok(())
-            }
+            Ok(()) => Ok(Some(f)),
             Err(std::fs::TryLockError::WouldBlock) => Err(DAEMON_RUNNING.into()),
-            Err(std::fs::TryLockError::Error(_)) => Ok(()),
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("{}：{e}", path.display())),
         }
     }
 }
@@ -510,11 +515,10 @@ fn blob_id(s: &str) -> Result<BlobId, Failure> {
 }
 
 fn run(cli: Cli) -> Result<(), Failure> {
-    if modifies_files(&cli.command)
-        && let Some(db) = &cli.db
-    {
-        DaemonLock::ensure_none_running(db)?;
-    }
+    let _guard = match &cli.db {
+        Some(db) if modifies_files(&cli.command) => DaemonLock::hold_while_modifying(db)?,
+        _ => None,
+    };
     match cli.command {
         Command::Fs(FsCommand::Create { tile_size }) => {
             if tile_size == 0 {
