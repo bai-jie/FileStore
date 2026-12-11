@@ -21,6 +21,20 @@ fn get_param(meta: &Meta, key: &str) -> Result<Option<String>, DataError> {
     })
 }
 
+/// 当前策略的一行说明，给命令行显示。
+pub fn describe(meta: &Meta) -> Result<String, DataError> {
+    let p = |key: &str| get_param(meta, key);
+    let or_none = |v: Option<String>| v.filter(|s| !s.is_empty()).unwrap_or_else(|| "无".into());
+    Ok(format!(
+        "副本 {}；分散 {}；读缓存 {}；写缓存 {}；缓存有效期 {} 秒",
+        p("policy.copies")?.unwrap_or_else(|| "1".into()),
+        or_none(p("policy.spread")?),
+        or_none(p("policy.read_cache")?),
+        or_none(p("policy.write_cache")?),
+        p("policy.cache_ttl")?.unwrap_or_else(|| (7 * 24 * 3600).to_string()),
+    ))
+}
+
 /// 读取当前策略；没有设置过时是一份、任意位置。
 pub fn get(meta: &Meta) -> Result<Policy, DataError> {
     let copies = get_param(meta, "policy.copies")?

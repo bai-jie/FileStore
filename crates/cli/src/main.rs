@@ -44,7 +44,9 @@ enum Command {
     /// 维护
     #[command(subcommand)]
     Maintain(MaintainCommand),
-    /// 把文件系统挂载到一个目录，前台运行，Ctrl-C 或 fusermount3 -u 卸载
+    /// 把文件系统挂载到一个目录（Windows 上是盘符，如 Z:），前台运行；Ctrl-C 卸载
+    ///
+    /// Linux 用 FUSE，macOS 用 macFUSE，Windows 用 WinFsp（需要带 winfsp 特性的版本）。
     Mount {
         mountpoint: PathBuf,
         /// 允许其他用户访问（需要 /etc/fuse.conf 启用 user_allow_other，超级用户除外）
@@ -59,8 +61,8 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: String,
     },
-    /// 文件和目录
-    #[command(flatten)]
+    /// 文件和目录的操作：ls、cat、put、mkdir、rm、mv 等
+    #[command(subcommand)]
     File(files::FileCommand),
 }
 
@@ -78,7 +80,7 @@ enum FsCommand {
     Backup { dest: PathBuf },
     /// 从备份恢复：校验备份后写成 --db 指定的新元数据库（该路径不能已存在）
     Restore { source: PathBuf },
-    /// 设置放置策略：每个 object 存几份
+    /// 查看或设置放置策略（不带任何选项时显示当前策略）
     Policy {
         #[arg(long)]
         copies: Option<usize>,
@@ -121,6 +123,8 @@ enum LocationCommand {
         #[arg(long)]
         force: bool,
     },
+    /// 改名
+    Rename { name: String, new_name: String },
     /// 设置存储位置的标签（整体替换）或意图
     Set {
         name: String,
@@ -441,6 +445,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 println!("已移除 {name}");
             }
         }
+        Command::Location(LocationCommand::Rename { name, new_name }) => {
+            let meta = open_meta(&cli.db, true)?;
+            locations::rename(&meta, &name, &new_name).map_err(|e| e.to_string())?;
+            println!("{name} 已改名为 {new_name}");
+        }
         Command::Location(LocationCommand::Set {
             name,
             tags,
@@ -488,6 +497,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
             spread,
         }) => {
             let meta = open_meta(&cli.db, true)?;
+            if copies.is_none()
+                && read_cache.is_none()
+                && write_cache.is_none()
+                && cache_ttl.is_none()
+                && spread.is_none()
+            {
+                println!(
+                    "{}",
+                    policy_store::describe(&meta).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
             if let Some(copies) = copies {
                 policy_store::set(&meta, copies, spread.as_deref()).map_err(|e| e.to_string())?;
             }

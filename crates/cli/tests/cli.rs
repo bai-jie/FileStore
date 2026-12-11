@@ -233,48 +233,75 @@ fn files_and_directories_by_path() {
         ],
         None,
     );
-    ok(&db, &["mkdir", "-p", "/docs/2026"], None);
+    ok(&db, &["file", "mkdir", "-p", "/docs/2026"], None);
     let payload: Vec<u8> = (0..5000u32).map(|i| (i % 249) as u8).collect();
-    ok(&db, &["put", "/docs/2026/report.bin"], Some(&payload));
-    let got = run(&db, &["cat", "/docs/2026/report.bin"], None);
+    ok(
+        &db,
+        &["file", "put", "/docs/2026/report.bin"],
+        Some(&payload),
+    );
+    let got = run(&db, &["file", "cat", "/docs/2026/report.bin"], None);
     assert!(got.status.success());
     assert_eq!(got.stdout, payload);
-    assert!(ok(&db, &["ls", "/docs/2026"], None).contains("report.bin"));
+    assert!(ok(&db, &["file", "ls", "/docs/2026"], None).contains("report.bin"));
 
     // 改名、硬链接、符号链接，跨进程保持。
     ok(
         &db,
-        &["mv", "/docs/2026/report.bin", "/docs/final.bin"],
+        &["file", "mv", "/docs/2026/report.bin", "/docs/final.bin"],
         None,
     );
-    ok(&db, &["ln", "/docs/final.bin", "/docs/again.bin"], None);
-    ok(&db, &["ln", "-s", "/docs/final.bin", "/docs/sym"], None);
-    let ls = ok(&db, &["ls", "/docs"], None);
+    ok(
+        &db,
+        &["file", "ln", "/docs/final.bin", "/docs/again.bin"],
+        None,
+    );
+    ok(
+        &db,
+        &["file", "ln", "-s", "/docs/final.bin", "/docs/sym"],
+        None,
+    );
+    let ls = ok(&db, &["file", "ls", "/docs"], None);
     assert!(ls.contains("sym -> /docs/final.bin"), "{ls}");
     assert!(
-        ok(&db, &["stat", "/docs/final.bin"], None).contains("  2 "),
+        ok(&db, &["file", "stat", "/docs/final.bin"], None).contains("  2 "),
         "两个名字，链接数 2"
     );
     ok(
         &db,
-        &["xattr", "set", "/docs/final.bin", "user.tag", "keep"],
+        &[
+            "file",
+            "xattr",
+            "set",
+            "/docs/final.bin",
+            "user.tag",
+            "keep",
+        ],
         None,
     );
     assert_eq!(
-        ok(&db, &["xattr", "get", "/docs/final.bin", "user.tag"], None).trim(),
+        ok(
+            &db,
+            &["file", "xattr", "get", "/docs/final.bin", "user.tag"],
+            None
+        )
+        .trim(),
         "keep"
     );
 
     // 删掉一个名字内容仍在；删光后 blob 被回收。
-    ok(&db, &["rm", "/docs/final.bin"], None);
-    assert_eq!(run(&db, &["cat", "/docs/again.bin"], None).stdout, payload);
+    ok(&db, &["file", "rm", "/docs/final.bin"], None);
+    assert_eq!(
+        run(&db, &["file", "cat", "/docs/again.bin"], None).stdout,
+        payload
+    );
     assert!(
-        !run(&db, &["rmdir", "/docs"], None).status.success(),
+        !run(&db, &["file", "rmdir", "/docs"], None).status.success(),
         "非空目录不能删"
     );
-    ok(&db, &["rm", "/docs/again.bin"], None);
+    ok(&db, &["file", "rm", "/docs/again.bin"], None);
     assert!(ok(&db, &["blob", "list"], None).trim().is_empty());
-    let bad = run(&db, &["cat", "/nope"], None);
+    let bad = run(&db, &["file", "cat", "/nope"], None);
     assert!(!bad.status.success());
 }
 
@@ -298,7 +325,7 @@ fn backup_and_restore_round_trip() {
         ],
         None,
     );
-    ok(&db, &["put", "/a.txt"], Some(b"hello backup"));
+    ok(&db, &["file", "put", "/a.txt"], Some(b"hello backup"));
 
     let bak = dir.path().join("fs.bak");
     ok(&db, &["fs", "backup", bak.to_str().unwrap()], None);
@@ -309,12 +336,19 @@ fn backup_and_restore_round_trip() {
             .success()
     );
     // 备份之后的改动不在备份里。
-    ok(&db, &["put", "/b.txt"], Some(b"later"));
+    ok(&db, &["file", "put", "/b.txt"], Some(b"later"));
 
     let restored = dir.path().join("restored.db");
     ok(&restored, &["fs", "restore", bak.to_str().unwrap()], None);
-    assert_eq!(ok(&restored, &["cat", "/a.txt"], None), "hello backup");
-    assert!(!run(&restored, &["cat", "/b.txt"], None).status.success());
+    assert_eq!(
+        ok(&restored, &["file", "cat", "/a.txt"], None),
+        "hello backup"
+    );
+    assert!(
+        !run(&restored, &["file", "cat", "/b.txt"], None)
+            .status
+            .success()
+    );
     // 目标已存在时拒绝恢复；不是元数据库的文件拒绝恢复。
     assert!(
         !run(&restored, &["fs", "restore", bak.to_str().unwrap()], None)
@@ -349,7 +383,7 @@ fn draining_moves_data_off_a_location_and_removal_is_guarded() {
     };
     ok(&db, &["fs", "create", "--tile-size", "1024"], None);
     add("d1");
-    ok(&db, &["put", "/a.txt"], Some(b"drain me"));
+    ok(&db, &["file", "put", "/a.txt"], Some(b"drain me"));
     add("d2");
 
     let usage = ok(&db, &["location", "usage", "d1"], None);
@@ -385,7 +419,7 @@ fn draining_moves_data_off_a_location_and_removal_is_guarded() {
     // 强制移除不丢数据（副本在 d2 上）。
     let msg = ok(&db, &["location", "remove", "d1", "--force"], None);
     assert!(!msg.contains("读不到"), "{msg}");
-    assert_eq!(ok(&db, &["cat", "/a.txt"], None), "drain me");
+    assert_eq!(ok(&db, &["file", "cat", "/a.txt"], None), "drain me");
     let list = ok(&db, &["location", "list"], None);
     assert!(
         !list
@@ -394,4 +428,40 @@ fn draining_moves_data_off_a_location_and_removal_is_guarded() {
         "{list}"
     );
     assert!(list.contains("d2"));
+}
+
+#[test]
+fn policy_is_shown_and_locations_can_be_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    for d in ["d1", "d2"] {
+        std::fs::create_dir(dir.path().join(d)).unwrap();
+        let p = format!("path={}", dir.path().join(d).display());
+        if d == "d1" {
+            ok(&db, &["fs", "create"], None);
+        }
+        ok(
+            &db,
+            &["location", "add", d, "--driver", "local-dir", "-c", &p],
+            None,
+        );
+    }
+    assert!(ok(&db, &["fs", "policy"], None).contains("副本 1"));
+    ok(&db, &["fs", "policy", "--copies", "2"], None);
+    assert!(ok(&db, &["fs", "policy"], None).contains("副本 2"));
+
+    ok(&db, &["location", "rename", "d1", "ssd"], None);
+    let list = ok(&db, &["location", "list"], None);
+    assert!(list.contains("ssd") && !list.contains(" d1 "), "{list}");
+    // 重名和不存在都拒绝。
+    assert!(
+        !run(&db, &["location", "rename", "ssd", "d2"], None)
+            .status
+            .success()
+    );
+    assert!(
+        !run(&db, &["location", "rename", "nope", "x"], None)
+            .status
+            .success()
+    );
 }

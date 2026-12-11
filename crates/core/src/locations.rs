@@ -239,6 +239,25 @@ pub fn set_tags(meta: &Meta, name: &str, tags: &Tags) -> Result<(), ControlError
     Ok(())
 }
 
+/// 改名。名字不能和别的存储位置重复。
+pub fn rename(meta: &Meta, name: &str, new_name: &str) -> Result<(), ControlError> {
+    if new_name.is_empty() {
+        return Err(ControlError("名字不能为空".into()));
+    }
+    let id = find_by_name(meta, name)?;
+    if name != new_name && list(meta)?.iter().any(|r| r.name == new_name) {
+        return Err(ControlError(format!("已有名为 {new_name} 的存储位置")));
+    }
+    meta.with(|c| {
+        c.execute(
+            "UPDATE locations SET name=?1 WHERE location_id=?2",
+            params![new_name, id.0.as_slice()],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 pub fn set_intent(meta: &Meta, name: &str, intent: Intent) -> Result<(), ControlError> {
     let id = find_by_name(meta, name)?;
     meta.with(|c| {
