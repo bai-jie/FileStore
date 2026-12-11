@@ -52,3 +52,29 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
           cmp dist/index.html ../../crates/web/assets/index.html
+
+  # 可下载的构建产物：每次推送在三个平台各构建一份发布版命令行程序。
+  # 在 Actions 页面对应运行的底部 Artifacts 里下载，保留 14 天。
+  build:
+    name: build ${{ matrix.os }}
+    needs: [linux, other-platforms]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            exe: filestore
+          - os: macos-latest
+            exe: filestore
+          - os: windows-latest
+            exe: filestore.exe
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release -p filestore-cli
+      - uses: actions/upload-artifact@v7
+        with:
+          name: filestore-${{ matrix.os }}
+          path: target/release/${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: 14
