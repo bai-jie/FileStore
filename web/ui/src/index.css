@@ -35,3 +35,5 @@ button.link { border: none; background: none; color: var(--accent); padding: 0; 
 .dirs { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; max-height: 260px; overflow: auto; margin-bottom: 8px; }
 code { font-size: 13px; }
 select { font: inherit; padding: 4px 8px; }
+.row .wide { flex: 1 1 280px; min-width: 200px; }
+.row textarea { font: inherit; }

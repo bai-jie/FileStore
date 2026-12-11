@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, post, size, type Location } from '../api'
+import { DirPicker } from '../components/DirPicker'
 import { useLoad, type Notify } from '../common'
 
 const INTENT_LABEL = { enabled: '启用', 'read-only': '只读', offline: '离线', draining: '排空' } as const
@@ -128,23 +129,31 @@ export function Locations({ notify }: { notify: Notify }) {
   )
 }
 
+/** 配置里只有一个目录路径的驱动：给路径输入框加浏览按钮，不必手写 键=值。 */
+const PATH_DRIVERS = ['local-dir']
+
 function AddLocation({ notify, done }: { notify: Notify; done: () => void }) {
   const drivers = useLoad(() => api<{ name: string; description: string }[]>('/api/drivers'))
   const [name, setName] = useState('')
   const [driver, setDriver] = useState('')
   const [config, setConfig] = useState('')
+  const [path, setPath] = useState('')
+  const [picking, setPicking] = useState(false)
   const chosen = driver || drivers.data?.[0]?.name || ''
+  const byPath = PATH_DRIVERS.includes(chosen)
   const submit = async () => {
     try {
-      await post('/api/location/add', { name, driver: chosen, config })
+      await post('/api/location/add', { name, driver: chosen, config: byPath ? `path=${path}` : config })
       notify(`已添加并接入 ${name}`)
       setName('')
       setConfig('')
+      setPath('')
       done()
     } catch (e) {
       notify((e as Error).message, true)
     }
   }
+  const hint = drivers.data?.find((d) => d.name === chosen)?.description
   return (
     <>
       <h3>添加存储位置</h3>
@@ -155,14 +164,39 @@ function AddLocation({ notify, done }: { notify: Notify; done: () => void }) {
             <option key={d.name} value={d.name} title={d.description}>{d.name}</option>
           ))}
         </select>
-        <textarea
-          placeholder={'配置，一行一个 键=值，例如\npath=/mnt/disk1'}
-          value={config}
-          onChange={(e) => setConfig(e.target.value)}
-          rows={2}
-        />
-        <button disabled={!name || !chosen} onClick={submit}>添加</button>
+        {byPath ? (
+          <>
+            <input
+              className="wide"
+              placeholder="目录的绝对路径，文件内容存在这里"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+            />
+            <button onClick={() => setPicking(true)}>浏览…</button>
+          </>
+        ) : (
+          <textarea
+            className="wide"
+            placeholder={'配置，一行一个 键=值，例如\npath=/mnt/disk1'}
+            value={config}
+            onChange={(e) => setConfig(e.target.value)}
+            rows={3}
+          />
+        )}
+        <button disabled={!name || !chosen || (byPath && !path)} onClick={submit}>添加</button>
       </div>
+      {hint && <p className="muted">{hint}</p>}
+      {picking && (
+        <DirPicker
+          start={path.startsWith('/') ? path : ''}
+          notify={notify}
+          onClose={() => setPicking(false)}
+          onPick={(p) => {
+            setPath(p)
+            setPicking(false)
+          }}
+        />
+      )}
     </>
   )
 }

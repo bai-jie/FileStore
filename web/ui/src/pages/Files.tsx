@@ -89,7 +89,7 @@ export function Files({ path, setPath, notify }: { path: string; setPath: (p: st
                 )}
               </td>
               <td>{e.kind === 'file' ? size(e.length) : ''}</td>
-              <td>{new Date(Number(e.mtime)).toLocaleString()}</td>
+              <td>{new Date(Number(e.mtime)).toLocaleString('zh-CN', { hour12: false })}</td>
               <td>
                 <button
                   onClick={() => {
