@@ -260,7 +260,8 @@ impl fuser::Filesystem for FuseFs {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
-        // S_IF* 在 macOS 上是 u16，Linux 上是 u32。
+        // S_IF* 在 macOS 上是 u16，Linux 上是 u32，所以这里的转换在 Linux 上是多余的。
+        #[allow(clippy::unnecessary_cast)]
         let kind = match mode & libc::S_IFMT as u32 {
             m if m == libc::S_IFREG as u32 => Kind::File,
             m if m == libc::S_IFIFO as u32 => Kind::Fifo,
