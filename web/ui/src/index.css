@@ -29,3 +29,9 @@ main.setup select { font: inherit; padding: 4px 8px; }
 .guide ol { list-style: none; padding-left: 0; }
 .guide li { margin: 6px 0; }
 button.link { border: none; background: none; color: var(--accent); padding: 0; text-decoration: underline; }
+
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center; justify-content: center; }
+.modal-body { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 20px 12px; width: min(560px, 92vw); max-height: 80vh; overflow: auto; }
+.dirs { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; max-height: 260px; overflow: auto; margin-bottom: 8px; }
+code { font-size: 13px; }
+select { font: inherit; padding: 4px 8px; }

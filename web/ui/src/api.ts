@@ -22,6 +22,20 @@ export interface Location {
   free: number | null
   error: string | null
 }
+export interface MountsInfo {
+  supported: boolean
+  allowed: boolean
+  platform: 'linux' | 'macos' | 'windows'
+  host: string
+  mounts: { mountpoint: string; subtree: string; read_only: boolean }[]
+  free_drives: string[]
+}
+export interface Browse {
+  path: string
+  parent: string | null
+  dirs: string[]
+  empty: boolean
+}
 export interface Entry {
   name: string
   kind: 'file' | 'dir' | 'symlink' | 'special'
