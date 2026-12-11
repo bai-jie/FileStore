@@ -1,5 +1,5 @@
 # Windows 挂载冒烟测试：需要已安装 WinFsp，并用 --features winfsp 构建过程序。
-# 用法：powershell -File tests/winfsp/smoke.ps1 <filestore.exe 的路径>
+# 用法：pwsh -File tests/winfsp/smoke.ps1 <filestore.exe 的路径>
 param([string]$Exe = "target\release\filestore.exe")
 $ErrorActionPreference = 'Stop'
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("fs-smoke-" + [guid]::NewGuid())

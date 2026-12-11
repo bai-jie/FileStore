@@ -97,7 +97,7 @@ jobs:
       - name: 安装 WinFsp
         run: choco install winfsp -y --no-progress
       - run: cargo build --release -p filestore-cli --features winfsp
-      - run: powershell -File tests/winfsp/smoke.ps1 target/release/filestore.exe
+      - run: pwsh -File tests/winfsp/smoke.ps1 target/release/filestore.exe
       - uses: actions/upload-artifact@v7
         with:
           name: filestore-windows-winfsp
