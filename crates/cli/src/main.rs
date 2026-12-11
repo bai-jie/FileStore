@@ -237,7 +237,78 @@ fn open_meta(db: &Option<PathBuf>, must_exist: bool) -> Result<Arc<Meta>, Failur
     Ok(Arc::new(Meta::open(path).map_err(|e| e.to_string())?))
 }
 
+/// 守护进程（serve、mount）运行期间持有的锁：同一个元数据库只能有一个守护进程，
+/// 其他命令靠它判断能不能改动文件和目录。放在元数据库旁边的一个小文件里。
+struct DaemonLock(#[allow(dead_code)] std::fs::File);
+
+fn daemon_lock_path(db: &std::path::Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".daemon");
+    PathBuf::from(name)
+}
+
+const DAEMON_RUNNING: &str = "serve 或 mount 正在使用这个元数据库，现在不能从命令行改动文件和目录\
+    （会和它内存里的状态冲突）。请通过它的网页界面或 WebDAV 操作，或先停止它；查看类的命令不受影响。";
+
+impl DaemonLock {
+    fn acquire(db: &std::path::Path) -> Result<Self, Failure> {
+        let path = daemon_lock_path(db);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("{}：{e}", path.display()))?;
+        match f.try_lock() {
+            Ok(()) => Ok(Self(f)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err("另一个 serve 或 mount 已经在使用这个元数据库".into())
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("{}：{e}", path.display())),
+        }
+    }
+
+    /// 命令要改动文件和目录之前调用：有守护进程在运行就拒绝。
+    fn ensure_none_running(db: &std::path::Path) -> Result<(), Failure> {
+        let Ok(f) = std::fs::File::open(daemon_lock_path(db)) else {
+            return Ok(());
+        };
+        match f.try_lock_shared() {
+            Ok(()) => {
+                let _ = f.unlock();
+                Ok(())
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(DAEMON_RUNNING.into()),
+            Err(std::fs::TryLockError::Error(_)) => Ok(()),
+        }
+    }
+}
+
+/// 这条命令会不会改动文件、目录或数据。存储位置和策略的设置不算：运行中的守护进程会
+/// 重新读取它们。
+fn modifies_files(c: &Command) -> bool {
+    use files::{FileCommand as F, XattrCommand as X};
+    match c {
+        Command::File(
+            F::Ls { .. }
+            | F::Stat { .. }
+            | F::Cat { .. }
+            | F::Xattr(X::Get { .. } | X::List { .. }),
+        ) => false,
+        Command::File(_) => true,
+        Command::Blob(
+            BlobCommand::List | BlobCommand::Length { .. } | BlobCommand::Read { .. },
+        ) => false,
+        Command::Blob(_) => true,
+        Command::Location(LocationCommand::Remove { .. }) => true,
+        Command::Maintain(MaintainCommand::Status) => false,
+        Command::Maintain(_) => true,
+        _ => false,
+    }
+}
+
 struct Daemon {
+    _lock: DaemonLock,
     fs: Arc<filestore_core::naming::Fs>,
     maintainer: filestore_core::maintenance::Maintainer,
     web: Option<filestore_web::Server>,
@@ -255,6 +326,7 @@ impl Daemon {
 /// 启动后台维护，可选地启动网页界面。
 fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
     use filestore_core::maintenance::Event;
+    let lock = DaemonLock::acquire(&o.db_path)?;
     eprintln!(
         "元数据库：{}（记录文件名、目录和文件在哪些存储位置，请定期备份：filestore metadata backup）",
         o.db_path.display()
@@ -314,6 +386,7 @@ fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
         None => None,
     };
     Ok(Daemon {
+        _lock: lock,
         fs,
         maintainer,
         web,
@@ -437,6 +510,11 @@ fn blob_id(s: &str) -> Result<BlobId, Failure> {
 }
 
 fn run(cli: Cli) -> Result<(), Failure> {
+    if modifies_files(&cli.command)
+        && let Some(db) = &cli.db
+    {
+        DaemonLock::ensure_none_running(db)?;
+    }
     match cli.command {
         Command::Fs(FsCommand::Create { tile_size }) => {
             if tile_size == 0 {

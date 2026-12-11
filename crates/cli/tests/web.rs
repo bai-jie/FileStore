@@ -405,7 +405,7 @@ fn commands_coexist_with_a_running_serve() {
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let _server = Server(child);
+    let server = Server(child);
     loop {
         let mut l = String::new();
         assert!(lines.read_line(&mut l).unwrap() > 0);
@@ -430,35 +430,47 @@ fn commands_coexist_with_a_running_serve() {
             String::from_utf8_lossy(&o.stderr)
         )
     };
-    // 只动元数据：成功，而且没有任何警告。
+    // 只读元数据，以及位置和策略的设置：成功，而且没有任何警告。
     for args in [
         &["blob", "list"][..],
-        &["file", "mkdir", "/docs"],
         &["file", "ls", "/"],
-        &["file", "stat", "/docs"],
-        &["file", "rmdir", "/docs"],
+        &["file", "stat", "/"],
         &["location", "list"],
+        &["location", "rename", "d1", "disk1"],
         &["fs", "info"],
+        &["fs", "policy"],
+        &["metadata", "verify"],
     ] {
         let o = run(args);
         assert!(o.status.success(), "{args:?}: {}", text(&o));
         assert!(!text(&o).contains("警告"), "{args:?}: {}", text(&o));
     }
-    // 读写内容：失败并说明原因。
+    // 改动文件和目录：会和运行中的 serve 内存里的状态冲突，拒绝。
     for args in [
-        &["file", "put", "/a.txt"][..],
-        &["file", "cat", "/a.txt"],
+        &["file", "mkdir", "/docs"][..],
+        &["file", "rm", "/nothing"],
+        &["file", "put", "/a.txt"],
+        &["blob", "create"],
+        &["location", "remove", "disk1"],
         &["maintain", "reconcile"],
         &["maintain", "reclaim"],
     ] {
         let o = run(args);
         assert!(!o.status.success(), "{args:?}");
         assert!(
-            text(&o).contains("正被另一个 filestore 实例使用"),
+            text(&o).contains("serve 或 mount 正在使用"),
             "{args:?}: {}",
             text(&o)
         );
     }
+    // 读文件内容要接入存储位置，而它们被占着：失败并说明原因。
+    let o = run(&["file", "cat", "/a.txt"]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o).contains("正被另一个 filestore 实例使用"),
+        "{}",
+        text(&o)
+    );
     // 查看状态：成功，并说明这个位置被占用。
     for args in [&["location", "status"][..], &["maintain", "status"]] {
         let o = run(args);
@@ -477,4 +489,8 @@ fn commands_coexist_with_a_running_serve() {
         "{}",
         text(&o)
     );
+    // serve 停掉之后一切恢复。
+    drop(server);
+    assert!(run(&["file", "mkdir", "/docs"]).status.success());
+    assert!(run(&["file", "put", "/docs/a.txt"]).status.success());
 }
