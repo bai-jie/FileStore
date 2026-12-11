@@ -293,9 +293,7 @@ impl LocalStore {
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
-                return Err(StorageError::NeedsAttention(
-                    "目录已被另一个实例占用".into(),
-                ));
+                return Err(StorageError::NeedsAttention(super::BUSY.into()));
             }
             Err(fs::TryLockError::Error(e)) => return Err(classify(&e)),
         }

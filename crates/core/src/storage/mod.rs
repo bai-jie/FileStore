@@ -8,6 +8,9 @@ mod types;
 
 pub use error::StorageError;
 
+/// 目录正被另一个实例（运行中的 serve 或 mount）独占时的说明，调用方靠它认出这种情况。
+pub const BUSY: &str = "目录已被另一个实例占用";
+
 /// 内置驱动的静态注册表。第一版只有本地目录驱动；内存驱动只用于测试，不在其中。
 pub fn builtin_drivers() -> Vec<std::sync::Arc<dyn Driver>> {
     vec![std::sync::Arc::new(local::LocalDirDriver)]

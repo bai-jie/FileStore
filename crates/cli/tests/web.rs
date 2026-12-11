@@ -375,3 +375,106 @@ fn serve_without_a_filesystem_offers_creating_one() {
     assert_eq!(http(&addr, "GET", "/api/status", &[], b"").0, 200);
     assert!(db.exists());
 }
+
+/// serve 在运行时独占着存储位置：只动元数据的命令照常可用，要读写文件内容的命令
+/// 说明原因后失败，查看状态的命令如实显示被占用。
+#[test]
+fn commands_coexist_with_a_running_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    cli(&db, &["fs", "create", "--tile-size", "1024"]);
+    cli(
+        &db,
+        &[
+            "location",
+            "add",
+            "d1",
+            "--driver",
+            "local-dir",
+            "-c",
+            &format!("path={}", disk.display()),
+        ],
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let _server = Server(child);
+    loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0);
+        if l.starts_with("网页界面") {
+            break;
+        }
+    }
+    std::thread::spawn(move || for _ in lines.lines() {});
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_filestore"))
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let text = |o: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    // 只动元数据：成功，而且没有任何警告。
+    for args in [
+        &["blob", "list"][..],
+        &["file", "mkdir", "/docs"],
+        &["file", "ls", "/"],
+        &["file", "stat", "/docs"],
+        &["file", "rmdir", "/docs"],
+        &["location", "list"],
+        &["fs", "info"],
+    ] {
+        let o = run(args);
+        assert!(o.status.success(), "{args:?}: {}", text(&o));
+        assert!(!text(&o).contains("警告"), "{args:?}: {}", text(&o));
+    }
+    // 读写内容：失败并说明原因。
+    for args in [
+        &["file", "put", "/a.txt"][..],
+        &["file", "cat", "/a.txt"],
+        &["maintain", "reconcile"],
+        &["maintain", "reclaim"],
+    ] {
+        let o = run(args);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(
+            text(&o).contains("正被另一个 filestore 实例使用"),
+            "{args:?}: {}",
+            text(&o)
+        );
+    }
+    // 查看状态：成功，并说明这个位置被占用。
+    for args in [&["location", "status"][..], &["maintain", "status"]] {
+        let o = run(args);
+        assert!(o.status.success(), "{args:?}: {}", text(&o));
+        assert!(
+            text(&o).contains("正被另一个实例使用"),
+            "{args:?}: {}",
+            text(&o)
+        );
+    }
+    // 第二个 serve 起不来，而不是带着残缺的视图运行。
+    let o = run(&["serve", "--listen", "127.0.0.1:0"]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o).contains("正被另一个 filestore 实例使用"),
+        "{}",
+        text(&o)
+    );
+}

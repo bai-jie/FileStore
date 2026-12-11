@@ -329,18 +329,49 @@ struct Opened {
     live: Arc<locations::LiveLocations>,
 }
 
-fn open_layer(db: &Option<PathBuf>) -> Result<DataLayer, Failure> {
-    let o = open_all(db)?;
+/// 一个命令对存储位置的需求。存储位置同一时刻只能被一个实例（运行中的 serve 或 mount，
+/// 或一次命令）独占，所以只在需要时才去接入。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// 只读写元数据：不接入存储位置，和运行中的 serve、mount 互不影响。
+    Nothing,
+    /// 要读写文件内容：位置被别的实例占用时报错，不带着残缺的视图继续。
+    Data,
+    /// 只报告状态：被占用的位置如实显示，不算错误。
+    Report,
+}
+
+fn open_layer(db: &Option<PathBuf>, need: Need) -> Result<DataLayer, Failure> {
+    let o = open_all(db, need)?;
     drop(o.live);
     Arc::try_unwrap(o.layer).map_err(|_| "内部错误：数据层仍被引用".to_string())
 }
 
-fn open_all(db: &Option<PathBuf>) -> Result<Opened, Failure> {
+fn open_all(db: &Option<PathBuf>, need: Need) -> Result<Opened, Failure> {
     let meta = open_meta(db, true)?;
-    let mut attached =
-        locations::attach_all(&meta, &builtin_drivers()).map_err(|e| e.to_string())?;
-    for (name, reason) in &attached.problems {
-        eprintln!("警告：存储位置 {name} 没有接入：{reason}");
+    let mut attached = if need == Need::Nothing {
+        locations::Attached {
+            stores: Vec::new(),
+            managed: Vec::new(),
+            problems: Vec::new(),
+        }
+    } else {
+        locations::attach_all(&meta, &builtin_drivers()).map_err(|e| e.to_string())?
+    };
+    if need == Need::Data {
+        if let Some((name, _)) = attached
+            .problems
+            .iter()
+            .find(|(_, r)| r.contains(filestore_core::storage::BUSY))
+        {
+            return Err(format!(
+                "存储位置 {name} 正被另一个 filestore 实例使用（可能是运行中的 serve 或 mount）。\n\
+                 请通过它的网页界面或 WebDAV 操作，或先停止它；只查看目录和属性的命令不受影响。"
+            ));
+        }
+        for (name, reason) in &attached.problems {
+            eprintln!("警告：存储位置 {name} 没有接入：{reason}");
+        }
     }
     let live = Arc::new(locations::LiveLocations::new(meta.clone(), &attached));
     // 数据层要拿走存储位置，管理句柄留在 `attached` 里供后台探测用。
@@ -393,7 +424,11 @@ fn print_locations(o: &Opened) {
         );
     }
     for (name, reason) in &o.attached.problems {
-        println!("{name}  没有接入：{reason}");
+        if reason.contains(filestore_core::storage::BUSY) {
+            println!("{name}  正被另一个实例使用（serve 或 mount 正在运行？），这里看不到它的状态");
+        } else {
+            println!("{name}  没有接入：{reason}");
+        }
     }
 }
 
@@ -465,7 +500,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
         }
         Command::Location(LocationCommand::Status) => {
-            let o = open_all(&cli.db)?;
+            let o = open_all(&cli.db, Need::Report)?;
             print_locations(&o);
         }
         Command::Location(LocationCommand::Usage { name }) => {
@@ -631,7 +666,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 }
                 db = Some(chosen.lock().unwrap().clone());
             }
-            let daemon = start_daemon(open_all(&db)?, Some(&listen))?;
+            let daemon = start_daemon(open_all(&db, Need::Data)?, Some(&listen))?;
             let _ = rx.recv();
             daemon.fs.flush_all();
             daemon.stop();
@@ -649,7 +684,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             mountpoint, web, ..
         } => {
             filestore_winfsp::init().map_err(|e| format!("{e}；请先安装 WinFsp"))?;
-            let daemon = start_daemon(open_all(&cli.db)?, web.as_deref())?;
+            let daemon = start_daemon(open_all(&cli.db, Need::Data)?, web.as_deref())?;
             // 挂载点写盘符（如 Z:）或一个不存在的目录。
             let mounted = filestore_winfsp::mount(daemon.fs.clone(), mountpoint.to_str())?;
             let (tx, rx) = std::sync::mpsc::channel();
@@ -668,7 +703,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             allow_other,
             web,
         } => {
-            let daemon = start_daemon(open_all(&cli.db)?, web.as_deref())?;
+            let daemon = start_daemon(open_all(&cli.db, Need::Data)?, web.as_deref())?;
             let fs = daemon.fs.clone();
             // Ctrl-C 和终止信号：请内核卸载，挂载调用随之返回，剩余数据在返回后刷出。
             let target = mountpoint.clone();
@@ -687,17 +722,34 @@ fn run(cli: Cli) -> Result<(), Failure> {
             r?;
         }
         Command::File(cmd) => {
-            let o = open_all(&cli.db)?;
+            // 只有读写文件内容的命令才需要存储位置；ls、stat、mkdir、rm 等只动元数据。
+            let need = if matches!(
+                cmd,
+                files::FileCommand::Put { .. }
+                    | files::FileCommand::Cat { .. }
+                    | files::FileCommand::Truncate { .. }
+            ) {
+                Need::Data
+            } else {
+                Need::Nothing
+            };
+            let o = open_all(&cli.db, need)?;
             let fs = filestore_core::naming::Fs::new(o.meta, o.layer, Arc::new(SystemClock))
                 .map_err(|e| e.to_string())?;
             files::run(&fs, cmd)?;
         }
         Command::Blob(cmd) => {
-            let layer = open_layer(&cli.db)?;
+            let need = match cmd {
+                BlobCommand::Read { .. }
+                | BlobCommand::Write { .. }
+                | BlobCommand::Truncate { .. } => Need::Data,
+                _ => Need::Nothing,
+            };
+            let layer = open_layer(&cli.db, need)?;
             blob(&layer, cmd)?;
         }
         Command::Maintain(MaintainCommand::Status) => {
-            let o = open_all(&cli.db)?;
+            let o = open_all(&cli.db, Need::Report)?;
             println!("存储位置：");
             print_locations(&o);
             let copies = policy_store::get(&o.meta)
@@ -746,12 +798,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
         }
         Command::Maintain(MaintainCommand::Reclaim) => {
-            let layer = open_layer(&cli.db)?;
+            let layer = open_layer(&cli.db, Need::Data)?;
             let n = layer.reclaim().map_err(|e| e.to_string())?;
             println!("已回收 {n} 个 object");
         }
         Command::Maintain(MaintainCommand::Check { repair }) => {
-            let layer = open_layer(&cli.db)?;
+            let layer = open_layer(&cli.db, Need::Data)?;
             let r = layer.check(repair).map_err(|e| e.to_string())?;
             println!(
                 "核对 {} 份副本：丢失 {}，损坏 {}，无法核对 {}，数据已丢失的 object {}，已移除记录 {}",
@@ -773,7 +825,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
         }
         Command::Maintain(MaintainCommand::Reconcile) => {
-            let layer = open_layer(&cli.db)?;
+            let layer = open_layer(&cli.db, Need::Data)?;
             let r = layer.reconcile().map_err(|e| e.to_string())?;
             println!(
                 "检查 {} 个 object：复制 {}，移除多余 {}，未满足 {}，出错 {}",
