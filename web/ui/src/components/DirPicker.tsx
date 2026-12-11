@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { FolderIcon } from './icons'
 import { api, post, type Browse } from '../api'
 import { useLoad, type Notify } from '../common'
@@ -8,6 +8,8 @@ export function DirPicker({ title, emptyOnly, start, onPick, onClose, notify }: 
   const [path, setPath] = useState(start)
   const [name, setName] = useState('')
   const dir = useLoad(() => api<Browse>('/api/browse?' + new URLSearchParams({ path })))
+  // 进入别的目录时重新列出（useLoad 只在出现时取一次）
+  useEffect(dir.reload, [path, dir.reload])
   const sep = dir.data?.path.includes('\\') ? '\\' : '/'
   const join = (base: string, n: string) => (base.endsWith(sep) ? base + n : base + sep + n)
   const make = async () => {
