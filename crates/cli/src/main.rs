@@ -190,6 +190,24 @@ enum MaintainCommand {
 
 type Failure = String;
 
+/// 新建元数据库并定下 tile 大小，根目录属于当前用户（元数据库文件的属主）。
+fn create_fs(db: &std::path::Path, tile_size: u64) -> Result<(), Failure> {
+    let meta = Meta::open(db).map_err(|e| e.to_string())?;
+    meta.init_tile_size(tile_size).map_err(|e| e.to_string())?;
+    let owner = std::fs::metadata(db).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let (uid, gid) = {
+        use std::os::unix::fs::MetadataExt;
+        (owner.uid(), owner.gid())
+    };
+    #[cfg(not(unix))]
+    let (uid, gid) = {
+        let _ = &owner;
+        (0, 0)
+    };
+    filestore_core::naming::init_root(&meta, uid, gid, SystemClock.now()).map_err(|e| e.to_string())
+}
+
 fn open_meta(db: &Option<PathBuf>, must_exist: bool) -> Result<Arc<Meta>, Failure> {
     let path = db
         .as_ref()
@@ -362,23 +380,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
             if tile_size == 0 {
                 return Err("tile 大小必须大于零".into());
             }
-            let meta = open_meta(&cli.db, false)?;
-            meta.init_tile_size(tile_size).map_err(|e| e.to_string())?;
-            // 根目录属于创建文件系统的用户（元数据库文件的属主）。
-            let owner = std::fs::metadata(cli.db.as_ref().ok_or("需要 --db")?)
-                .map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            let (uid, gid) = {
-                use std::os::unix::fs::MetadataExt;
-                (owner.uid(), owner.gid())
-            };
-            #[cfg(not(unix))]
-            let (uid, gid) = {
-                let _ = &owner;
-                (0, 0)
-            };
-            filestore_core::naming::init_root(&meta, uid, gid, SystemClock.now())
-                .map_err(|e| e.to_string())?;
+            create_fs(
+                cli.db
+                    .as_ref()
+                    .ok_or("请用 --db 或环境变量 FILESTORE_DB 指定元数据库")?,
+                tile_size,
+            )?;
             println!("已创建，tile 大小 {tile_size} 字节");
         }
         Command::Fs(FsCommand::Info) => {
@@ -527,12 +534,41 @@ fn run(cli: Cli) -> Result<(), Failure> {
             .map_err(|e| e.to_string())?;
         }
         Command::Serve { listen } => {
-            let daemon = start_daemon(open_all(&cli.db)?, Some(&listen))?;
+            // 退出信号和“文件系统已创建”走同一个通道。
+            enum Msg {
+                Stop,
+                Created,
+            }
             let (tx, rx) = std::sync::mpsc::channel();
+            let stop = tx.clone();
             ctrlc::set_handler(move || {
-                let _ = tx.send(());
+                let _ = stop.send(Msg::Stop);
             })
             .map_err(|e| e.to_string())?;
+            // 数据库还不存在：先只提供一个创建页面，创建完成后换成正常的服务。
+            if let Some(path) = cli.db.clone().filter(|p| !p.exists()) {
+                let created = tx.clone();
+                let target = path.clone();
+                let setup = filestore_web::serve_setup(
+                    &listen,
+                    Arc::new(move |tile| {
+                        create_fs(&target, tile)?;
+                        let _ = created.send(Msg::Created);
+                        Ok(())
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+                eprintln!(
+                    "还没有文件系统 {}：请在浏览器打开 http://{}/ 创建",
+                    path.display(),
+                    setup.addr
+                );
+                match rx.recv() {
+                    Ok(Msg::Created) => setup.stop(),
+                    _ => return Ok(()),
+                }
+            }
+            let daemon = start_daemon(open_all(&cli.db)?, Some(&listen))?;
             let _ = rx.recv();
             daemon.fs.flush_all();
             daemon.stop();

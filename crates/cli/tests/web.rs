@@ -281,3 +281,72 @@ fn browse_upload_download_delete_and_guard_rails() {
     assert_eq!(http(&addr, "GET", "/api/ls?path=/docs", &[], b"").0, 404);
     assert_eq!(http(&addr, "POST", "/api/delete?path=/", &[X], b"").0, 400);
 }
+
+#[test]
+fn serve_without_a_filesystem_offers_creating_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fresh.db");
+    // 创建完成后服务要在同一个地址上重新起来，所以先挑一个空闲端口。
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--listen", &addr])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let _server = Server(child);
+    loop {
+        let mut l = String::new();
+        assert!(lines.read_line(&mut l).unwrap() > 0);
+        if l.contains("请在浏览器打开") {
+            break;
+        }
+    }
+    std::thread::spawn(move || for _ in lines.lines() {});
+
+    let (c, body) = http(&addr, "GET", "/api/setup", &[], b"");
+    assert_eq!(c, 200);
+    assert!(String::from_utf8(body).unwrap().contains("\"needed\":true"));
+    assert_eq!(http(&addr, "GET", "/", &[], b"").0, 200);
+    // 创建之前其他接口都不可用，创建本身要带防跨站头、参数要合法。
+    assert_eq!(http(&addr, "GET", "/api/status", &[], b"").0, 503);
+    assert_eq!(
+        http(&addr, "POST", "/api/setup/create?tile_size=4096", &[], b"").0,
+        403
+    );
+    assert_eq!(
+        http(&addr, "POST", "/api/setup/create?tile_size=0", &[X], b"").0,
+        400
+    );
+    assert!(!db.exists());
+
+    assert_eq!(
+        http(&addr, "POST", "/api/setup/create?tile_size=4096", &[X], b"").0,
+        200
+    );
+    // 换成正常服务后 needed 变成 false，其他接口可用。
+    let mut ready = false;
+    for _ in 0..100 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(mut s) = TcpStream::connect(&addr) {
+            let _ =
+                s.write_all(format!("GET /api/setup HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes());
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            if out.contains("\"needed\":false") {
+                ready = true;
+                break;
+            }
+        }
+    }
+    assert!(ready, "创建之后服务没有换成正常模式");
+    assert_eq!(http(&addr, "GET", "/api/status", &[], b"").0, 200);
+    assert!(db.exists());
+}

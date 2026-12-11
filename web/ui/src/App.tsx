@@ -30,7 +30,118 @@ function useLoad<T>(load: () => Promise<T>, every?: number) {
   return { data, error, reload }
 }
 
-export default function App() {
+const TILE_CHOICES = [
+  { value: 16 * 1024 * 1024, label: '16 MiB：小文件和随机修改多' },
+  { value: 64 * 1024 * 1024, label: '64 MiB：推荐，适合大多数情况' },
+  { value: 256 * 1024 * 1024, label: '256 MiB：大文件为主' },
+]
+
+/** 还没有文件系统时的首屏：解释并创建。 */
+function Setup() {
+  const [tile, setTile] = useState(64 * 1024 * 1024)
+  const [state, setState] = useState<'idle' | 'creating' | 'starting'>('idle')
+  const [error, setError] = useState<string>()
+  const create = async () => {
+    setState('creating')
+    setError(undefined)
+    try {
+      await post('/api/setup/create', { tile_size: tile })
+    } catch (e) {
+      setError((e as Error).message)
+      setState('idle')
+      return
+    }
+    // 服务换成正常模式需要一小会儿，等它好了再刷新。
+    setState('starting')
+    const wait = async () => {
+      for (let i = 0; i < 60; i++) {
+        try {
+          const r = await api<{ needed: boolean }>('/api/setup')
+          if (!r.needed) return location.reload()
+        } catch {
+          /* 切换瞬间连不上，继续等 */
+        }
+        await new Promise((r) => setTimeout(r, 500))
+      }
+      setError('等待服务启动超时，请刷新页面')
+      setState('idle')
+    }
+    void wait()
+  }
+  return (
+    <main className="setup">
+      <h2>欢迎使用 FileStore</h2>
+      <p>
+        这里还没有文件系统。FileStore 把多块盘、分区或网盘合成一个目录树；文件放在哪些存储位置上由你决定，
+        盘离线时目录结构仍然可以浏览。
+      </p>
+      <p>
+        先创建文件系统，然后添加第一个存储位置（比如一个本地目录或一块外置盘），就可以上传文件了。
+      </p>
+      <h3>分块大小</h3>
+      <p className="muted">
+        文件按这个大小切成块来管理。<b>创建之后不能再改</b>；不确定就用推荐值。
+      </p>
+      <p>
+        <select value={tile} onChange={(e) => setTile(Number(e.target.value))} disabled={state !== 'idle'}>
+          {TILE_CHOICES.map((c) => (
+            <option key={c.value} value={c.value}>
+              {c.label}
+            </option>
+          ))}
+        </select>
+      </p>
+      {error && <p className="bad">{error}</p>}
+      <button onClick={create} disabled={state !== 'idle'}>
+        {state === 'idle' ? '创建文件系统' : state === 'creating' ? '正在创建…' : '正在启动…'}
+      </button>
+    </main>
+  )
+}
+
+/** 概览页顶上的“下一步”：把还没做的事按顺序列出来。 */
+function GettingStarted({ status, go }: { status: Status; go: (p: Page) => void }) {
+  const root = useLoad(() => api<Listing>('/api/ls?path=/'), 10000)
+  if (!root.data) return null
+  const hasLocation = status.locations_total > 0
+  const hasFiles = root.data.entries.length > 0
+  const onlyOne = status.locations_total === 1
+  if (hasLocation && hasFiles && !onlyOne) return null
+  const Step = ({ done, text, action, page }: { done: boolean; text: string; action: string; page: Page }) => (
+    <li className={done ? 'muted' : ''}>
+      {done ? '✓ ' : '○ '}
+      {text}{' '}
+      {!done && (
+        <button onClick={() => go(page)} className="link">
+          {action}
+        </button>
+      )}
+    </li>
+  )
+  return (
+    <div className="guide">
+      <h3>快速开始</h3>
+      <ol>
+        <Step done text="创建文件系统" action="" page="overview" />
+        <Step
+          done={hasLocation}
+          text="添加一个存储位置：一个本地目录、外置盘或分区"
+          action="去添加"
+          page="locations"
+        />
+        <Step done={hasFiles} text="上传第一个文件" action="去文件页" page="files" />
+      </ol>
+      {hasLocation && onlyOne && (
+        <p className="warn">
+          现在只有一个存储位置，每份数据只有一个副本，这块盘坏了数据就没了。再添加一个存储位置，
+          并在“存储位置”页把“每个 object 存几份”设成 2，系统会自动补齐副本。
+        </p>
+      )}
+    </div>
+  )
+}
+
+function Main() {
   const [page, setPage] = useState<Page>('overview')
   const [path, setPath] = useState('/')
   const [toast, setToast] = useState<{ text: string; bad: boolean }>()
@@ -53,7 +164,7 @@ export default function App() {
         </nav>
       </header>
       <main>
-        {page === 'overview' && <Overview />}
+        {page === 'overview' && <Overview go={setPage} />}
         {page === 'locations' && <Locations notify={notify} />}
         {page === 'files' && <Files path={path} setPath={setPath} notify={notify} />}
         {page === 'tasks' && <Tasks notify={notify} />}
@@ -73,7 +184,7 @@ function Card({ title, value, sub }: { title: string; value: string; sub?: strin
   )
 }
 
-function Overview() {
+function Overview({ go }: { go: (p: Page) => void }) {
   const s = useLoad(() => api<Status>('/api/status'), 5000)
   const ev = useLoad(() => api<string[]>('/api/events'), 5000)
   if (s.error) return <p className="bad">{s.error}</p>
@@ -81,6 +192,7 @@ function Overview() {
   const d = s.data
   return (
     <>
+      <GettingStarted status={d} go={go} />
       <div className="cards">
         <Card title="存储位置在线" value={`${d.locations_online} / ${d.locations_total}`} />
         <Card title="可用空间" value={size(d.capacity_free)} sub={'总 ' + size(d.capacity_total)} />
@@ -488,4 +600,16 @@ function PolicyPanel({ notify }: { notify: Notify }) {
       </div>
     </>
   )
+}
+
+export default function App() {
+  const [needed, setNeeded] = useState<boolean>()
+  useEffect(() => {
+    api<{ needed: boolean }>('/api/setup').then(
+      (r) => setNeeded(r.needed),
+      () => setNeeded(false),
+    )
+  }, [])
+  if (needed === undefined) return null
+  return needed ? <Setup /> : <Main />
 }

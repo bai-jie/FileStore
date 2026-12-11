@@ -23,3 +23,9 @@ input { font:inherit; padding:4px 8px; border:1px solid var(--line); border-radi
 .toast.bad { border-color:var(--bad); }
 .row { display:flex; gap:8px; align-items:center; margin:10px 0; flex-wrap:wrap; }
 a.l { color:var(--accent); cursor:pointer; text-decoration:none; }
+main.setup { max-width: 640px; margin: 48px auto; padding: 0 16px; }
+main.setup select { font: inherit; padding: 4px 8px; }
+.guide { border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 4px 16px 8px; margin-bottom: 16px; }
+.guide ol { list-style: none; padding-left: 0; }
+.guide li { margin: 6px 0; }
+button.link { border: none; background: none; color: var(--accent); padding: 0; text-decoration: underline; }

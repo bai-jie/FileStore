@@ -65,6 +65,55 @@ impl Drop for Server {
 }
 
 pub fn serve(svc: Arc<Services>, addr: &str) -> std::io::Result<Server> {
+    spawn(addr, Arc::new(move |req| handle(&svc, req)))
+}
+
+/// 创建文件系统的回调：参数是 tile 大小（字节）。
+pub type CreateFn = Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>;
+
+/// 还没有文件系统时的服务：只有一个创建页面。`create` 成功后由调用方停掉它，
+/// 换成正常的服务；页面会一直等到正常的服务起来再刷新。
+pub fn serve_setup(addr: &str, create: CreateFn) -> std::io::Result<Server> {
+    spawn(addr, Arc::new(move |req| handle_setup(&create, req)))
+}
+
+pub const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
+
+fn handle_setup(create: &CreateFn, req: Request) -> Response {
+    if let Some(r) = guard(&req) {
+        return r;
+    }
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => index_page(),
+        ("GET", "/api/setup") => Response::json(
+            200,
+            json::object(&[
+                ("needed", "true".into()),
+                ("default_tile_size", DEFAULT_TILE_SIZE.to_string()),
+            ]),
+        ),
+        ("POST", "/api/setup/create") => {
+            if req.headers.get("x-requested-with").map(String::as_str) != Some("filestore") {
+                return Response::error(403, "missing X-Requested-With");
+            }
+            let tile = match param(&req, "tile_size").map(|s| s.parse::<u64>()) {
+                Ok(Ok(n)) if n > 0 => n,
+                Ok(_) => return Response::error(400, "tile 大小必须是正整数"),
+                Err((c, m)) => return Response::error(c, &m),
+            };
+            match create(tile) {
+                Ok(()) => ok(),
+                Err(e) => Response::error(500, &e),
+            }
+        }
+        _ => Response::error(503, "还没有创建文件系统"),
+    }
+}
+
+fn spawn(
+    addr: &str,
+    handler: Arc<dyn Fn(Request) -> Response + Send + Sync>,
+) -> std::io::Result<Server> {
     let listener = TcpListener::bind(addr)?;
     let addr = listener.local_addr()?;
     if !addr.ip().is_loopback() {
@@ -78,10 +127,10 @@ pub fn serve(svc: Arc<Services>, addr: &str) -> std::io::Result<Server> {
             match listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false).ok();
-                    let svc = svc.clone();
+                    let handler = handler.clone();
                     std::thread::spawn(move || {
                         let resp = match http::read_request(&stream) {
-                            Ok(req) => handle(&svc, req),
+                            Ok(req) => handler(req),
                             Err(code) => Response::error(code, "bad request"),
                         };
                         http::write_response(&stream, resp);
@@ -117,19 +166,36 @@ fn is_local_host(h: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-fn handle(svc: &Services, mut req: Request) -> Response {
-    let local_only = svc_is_loopback_required();
-    if local_only {
+/// Host 和 Origin 检查，拒绝时返回响应。
+fn guard(req: &Request) -> Option<Response> {
+    if svc_is_loopback_required() {
         match req.headers.get("host") {
             Some(h) if is_local_host(h) => {}
-            _ => return Response::error(403, "host not allowed"),
+            _ => return Some(Response::error(403, "host not allowed")),
         }
         if let Some(o) = req.headers.get("origin") {
             let host = o.split("://").nth(1).unwrap_or("");
             if !is_local_host(host) {
-                return Response::error(403, "origin not allowed");
+                return Some(Response::error(403, "origin not allowed"));
             }
         }
+    }
+    None
+}
+
+fn index_page() -> Response {
+    Response {
+        status: 200,
+        content_type: "text/html; charset=utf-8".into(),
+        extra: vec![],
+        body: INDEX.as_bytes().to_vec(),
+        stream: None,
+    }
+}
+
+fn handle(svc: &Services, mut req: Request) -> Response {
+    if let Some(r) = guard(&req) {
+        return r;
     }
     if req.path == "/dav" || req.path.starts_with("/dav/") {
         return dav::handle(svc, req);
@@ -143,13 +209,7 @@ fn handle(svc: &Services, mut req: Request) -> Response {
         return Response::error(405, "method not allowed");
     }
     if req.path == "/" {
-        return Response {
-            status: 200,
-            content_type: "text/html; charset=utf-8".into(),
-            extra: vec![],
-            body: INDEX.as_bytes().to_vec(),
-            stream: None,
-        };
+        return index_page();
     }
     let result = route(svc, &mut req);
     match result {
@@ -216,6 +276,10 @@ fn route(svc: &Services, req: &mut Request) -> R {
             svc.live.invalidate();
             Ok(ok())
         }
+        "/api/setup" => Ok(Response::json(
+            200,
+            json::object(&[("needed", "false".into())]),
+        )),
         "/api/location/usage" => {
             let o = locations::occupancy(&svc.meta, param(req, "name")?).map_err(fs_err)?;
             Ok(Response::json(
