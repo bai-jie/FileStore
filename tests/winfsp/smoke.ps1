@@ -41,7 +41,7 @@ try {
     Check ((Get-FileHash $big).Hash -eq (Get-FileHash X:\big.bin).Hash) "5 MB 文件内容一致"
     Check ((Get-Item X:\big.bin).Length -eq 5MB) "文件长度"
 
-    Set-Content X:\中文 名.txt "x"
+    Set-Content -LiteralPath "X:\中文 名.txt" -Value "x"
     Check (Test-Path "X:\中文 名.txt") "中文和空格的文件名"
 
     Remove-Item X:\d -Recurse
