@@ -32,7 +32,7 @@ fn start(db: &Path, auth: Option<&str>) -> (Server, String) {
         .args(["serve", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped());
     if let Some(a) = auth {
-        cmd.env("FILESTORE_DAV_AUTH", a);
+        cmd.env("FILESTORE_AUTH", a);
     }
     let mut child = cmd.spawn().unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap());
@@ -245,7 +245,7 @@ fn webdav_basic_operations() {
 }
 
 #[test]
-fn webdav_requires_the_password_when_configured_and_rejects_foreign_hosts() {
+fn webdav_requires_the_password_when_configured_and_relaxes_host_checks_only_with_a_login() {
     let (_dir, db) = setup();
     let (_s, a) = start(&db, Some("me:secret"));
     assert_eq!(req(&a, "PROPFIND", "/dav/", &[("Depth", "0")], b"").0, 401);
@@ -273,9 +273,24 @@ fn webdav_requires_the_password_when_configured_and_rejects_foreign_hosts() {
         401
     );
 
-    let mut s = TcpStream::connect(&a).unwrap();
-    s.write_all(b"PROPFIND /dav/ HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Basic bWU6c2VjcmV0\r\n\r\n").unwrap();
-    let mut out = String::new();
-    s.read_to_string(&mut out).unwrap();
+    // 设置了登录：通过认证的请求可以用任何主机名访问，没认证的还是拒绝。
+    let raw = |addr: &str, extra: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "PROPFIND /dav/ HTTP/1.1\r\nHost: nas.example\r\nDepth: 0\r\n{extra}\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    assert!(raw(&a, "Authorization: Basic bWU6c2VjcmV0\r\n").starts_with("HTTP/1.1 207"));
+    assert!(raw(&a, "").starts_with("HTTP/1.1 401"));
+    // 没设置登录：外来的主机名一律拒绝，防止别的网页借浏览器访问。
+    let db2 = _dir.path().join("plain.db");
+    cli(&db2, &["fs", "create"]);
+    let (_s2, b) = start(&db2, None);
+    let out = raw(&b, "");
     assert!(out.starts_with("HTTP/1.1 403"), "{out}");
 }

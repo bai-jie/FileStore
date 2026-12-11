@@ -1,7 +1,8 @@
 //! 网页界面的服务端：本地 HTTP + JSON 接口，页面内嵌在二进制里。
 //!
-//! 只监听本机地址；写操作（非 GET）要带 `X-Requested-With: filestore` 头，
-//! 并且 `Host`、`Origin` 必须是本机地址，防止别的网页借浏览器发请求。没有登录。
+//! 写操作（非 GET）要带 `X-Requested-With: filestore` 头。没有设置登录时，`Host`、`Origin`
+//! 必须是本机地址，防止别的网页借浏览器发请求。设置环境变量 `FILESTORE_AUTH=用户名:密码` 后，所有请求（界面、接口、
+//! WebDAV）都要通过 HTTP Basic 认证，认证通过的请求可以从别处访问和管理。
 
 mod dav;
 mod http;
@@ -139,8 +140,10 @@ fn spawn(
 ) -> std::io::Result<Server> {
     let listener = TcpListener::bind(addr)?;
     let addr = listener.local_addr()?;
-    if !addr.ip().is_loopback() {
-        eprintln!("警告：界面监听在 {addr}，没有登录保护，同网络的人都能管理你的文件");
+    if !addr.ip().is_loopback() && !auth_configured() {
+        eprintln!(
+            "警告：界面监听在 {addr}，没有登录保护，同网络的人都能管理你的文件；可设置环境变量 FILESTORE_AUTH=用户名:密码"
+        );
     }
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -190,7 +193,61 @@ fn is_local_host(h: &str) -> bool {
 }
 
 /// Host 和 Origin 检查，拒绝时返回响应。
+/// 是否设置了登录（环境变量 `FILESTORE_AUTH=用户名:密码`）。
+pub(crate) fn auth_configured() -> bool {
+    std::env::var("FILESTORE_AUTH").is_ok_and(|v| !v.is_empty())
+}
+
+fn authorized(req: &Request) -> bool {
+    let Ok(want) = std::env::var("FILESTORE_AUTH") else {
+        return true;
+    };
+    let Some(v) = req.headers.get("authorization") else {
+        return false;
+    };
+    let Some(b64) = v.strip_prefix("Basic ") else {
+        return false;
+    };
+    base64_decode(b64.trim()).is_some_and(|got| got == want.as_bytes())
+}
+
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.bytes().filter(|c| *c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 fn guard(req: &Request) -> Option<Response> {
+    if auth_configured() {
+        // 有登录保护时，没有通过认证的请求一律拒绝；通过的可以从任何地址访问，
+        // Host 和 Origin 的限制不再需要。
+        if authorized(req) {
+            return None;
+        }
+        let mut r = Response::error(401, "需要登录");
+        r.extra.push((
+            "WWW-Authenticate".into(),
+            "Basic realm=\"FileStore\"".into(),
+        ));
+        return Some(r);
+    }
     if svc_is_loopback_required() {
         match req.headers.get("host") {
             Some(h) if is_local_host(h) => {}

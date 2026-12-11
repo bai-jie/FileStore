@@ -3,7 +3,7 @@
 //! 实现的是常用的那部分：`OPTIONS`、`PROPFIND`、`PROPPATCH`（只回应不保存）、`GET`/`HEAD`（含单段
 //! `Range`）、`PUT`（先写临时名再改名，中断不会留下半个文件）、`DELETE`（目录递归）、`MKCOL`、
 //! `MOVE`、`COPY`，以及只有形式的 `LOCK`/`UNLOCK`（有些客户端不拿到锁就不肯写）。
-//! 设置环境变量 `FILESTORE_DAV_AUTH=用户名:密码` 后要求 HTTP Basic 认证。
+//! 登录保护（`FILESTORE_AUTH`）在入口处统一检查，这里不再单独处理。
 
 use std::io::{Read, Write};
 
@@ -181,51 +181,7 @@ fn iso_date(ms: u64) -> String {
 
 // ---- 认证和入口 ----
 
-fn authorized(req: &Request) -> bool {
-    let Ok(want) = std::env::var("FILESTORE_DAV_AUTH") else {
-        return true;
-    };
-    let Some(v) = req.headers.get("authorization") else {
-        return false;
-    };
-    let Some(b64) = v.strip_prefix("Basic ") else {
-        return false;
-    };
-    base64_decode(b64.trim()).is_some_and(|got| got == want.as_bytes())
-}
-
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0);
-    for c in s.bytes().filter(|c| *c != b'=') {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
 pub fn handle(svc: &Services, mut req: Request) -> Response {
-    if !authorized(&req) {
-        let mut r = status(401);
-        r.extra.push((
-            "WWW-Authenticate".into(),
-            "Basic realm=\"FileStore\"".into(),
-        ));
-        return r;
-    }
     let ctx = Ctx::root();
     let path = fs_path(&req.path);
     let fs = &svc.fs;
