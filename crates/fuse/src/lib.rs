@@ -860,14 +860,39 @@ fn system_unmount(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// 这个路径现在是不是一个 filestore 挂载点。以系统的实际状态为准：用户在外面卸载了，
+/// 这个路径现在是不是一个 FUSE 挂载点。以系统的实际状态为准：用户在外面卸载了，
 /// 这里就变成 false。
+#[cfg(target_os = "linux")]
 pub fn is_mounted(mountpoint: &Path) -> bool {
     let Ok(want) = std::fs::canonicalize(mountpoint) else {
         // 路径已经访问不了：挂载点失效（例如进程被杀后留下的断开连接）也算没挂着。
         return false;
     };
     mounted_paths().contains(&want)
+}
+
+/// macOS：问系统这个路径所在文件系统的类型和挂载点，不去解析 `mount` 命令的文本。
+/// macFUSE 的文件系统类型名里带 `fuse`（`macfuse` 或旧版的 `osxfuse`）。
+#[cfg(target_os = "macos")]
+pub fn is_mounted(mountpoint: &Path) -> bool {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(want) = std::fs::canonicalize(mountpoint) else {
+        return false;
+    };
+    let Ok(c) = CString::new(want.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `st` 是全零的普通结构体，`statfs` 只往里写；两个名字字段由系统保证以 NUL 结尾。
+    unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        if libc::statfs(c.as_ptr(), &mut st) != 0 {
+            return false;
+        }
+        let ty = CStr::from_ptr(st.f_fstypename.as_ptr()).to_string_lossy();
+        let on = CStr::from_ptr(st.f_mntonname.as_ptr()).to_string_lossy();
+        ty.contains("fuse") && std::path::Path::new(&*on) == want
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -906,19 +931,4 @@ fn unescape(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-#[cfg(target_os = "macos")]
-fn mounted_paths() -> Vec<std::path::PathBuf> {
-    let Ok(out) = std::process::Command::new("mount").output() else {
-        return vec![];
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| l.starts_with("filestore@") || l.contains("(macfuse") || l.contains("(osxfuse"))
-        .filter_map(|l| {
-            let rest = l.split_once(" on ")?.1;
-            Some(std::path::PathBuf::from(rest.rsplit_once(" (")?.0))
-        })
-        .collect()
 }

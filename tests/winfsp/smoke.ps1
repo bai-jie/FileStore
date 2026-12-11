@@ -58,4 +58,53 @@ try {
 } finally {
     if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
 }
+
+# 第二部分：一个运行中的 serve 同时管理多个挂载（子目录、只读），命令行的请求转给它。
+$srv = Start-Process $Exe -ArgumentList @("--db", $db, "serve", "--listen", "127.0.0.1:0") -PassThru `
+    -RedirectStandardOutput "$work\serve.out" -RedirectStandardError "$work\serve.err"
+try {
+    $deadline = (Get-Date).AddSeconds(40)
+    $up = $false
+    while (-not $up -and (Get-Date) -lt $deadline) {
+        if ($srv.HasExited) { throw "serve 提前退出：$(Get-Content "$work\serve.err" -Raw)" }
+        & $Exe --db $db mounts *> $null
+        $up = ($LASTEXITCODE -eq 0)
+        if (-not $up) { Start-Sleep -Milliseconds 300 }
+    }
+    Check $up "serve 起来了，命令行能连上它"
+
+    Fs file mkdir /a
+    Set-Content -Path "$work\x.txt" -Value "in a" -NoNewline
+    Fs file put /a/x.txt --file "$work\x.txt"
+    Fs mount Y: --subtree /a
+    Fs mount Z: --read-only
+    $deadline = (Get-Date).AddSeconds(20)
+    while (-not ((Test-Path "Y:\") -and (Test-Path "Z:\")) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    Check ((Test-Path "Y:\") -and (Test-Path "Z:\")) "两个盘符同时出现"
+    Check ((Get-Content Y:\x.txt -Raw) -eq "in a") "子目录挂载里看到文件，且它就是根"
+    Check (Test-Path Z:\a\x.txt) "整个文件系统的挂载里文件在 a 目录下"
+    $blocked = $false
+    try { Set-Content -Path Z:\new.txt -Value "x" -ErrorAction Stop } catch { $blocked = $true }
+    Check $blocked "只读挂载不能写"
+    Set-Content -Path Y:\y.txt -Value "via Y" -NoNewline
+    Check ((Get-Content Z:\a\y.txt -Raw) -eq "via Y") "在一个挂载里写，另一个立刻看到"
+    $listed = @(& $Exe --db $db mounts)
+    Check ($listed.Count -eq 2) "mounts 列出两个挂载"
+
+    Fs umount Y:
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Test-Path "Y:\") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    Check (-not (Test-Path "Y:\")) "卸载后盘符消失"
+    Check (Test-Path "Z:\") "另一个挂载不受影响"
+    $listed = @(& $Exe --db $db mounts)
+    Check ($listed.Count -eq 1) "mounts 只剩一个"
+} catch {
+    Annotate ("第二部分失败：" + $_.Exception.Message + " @ " + $_.InvocationInfo.ScriptLineNumber)
+    foreach ($f in @("$work\serve.out", "$work\serve.err")) {
+        if (Test-Path $f) { Annotate ($f + ": " + (Get-Content $f -Raw)) }
+    }
+    throw
+} finally {
+    if (-not $srv.HasExited) { Stop-Process -Id $srv.Id -Force }
+}
 Write-Host "全部通过"

@@ -23,6 +23,7 @@ const fn nt(code: u32) -> NTSTATUS {
 const STATUS_INVALID_PARAMETER: NTSTATUS = nt(0xC000_000D);
 const STATUS_END_OF_FILE: NTSTATUS = nt(0xC000_0011);
 const STATUS_ACCESS_DENIED: NTSTATUS = nt(0xC000_0022);
+const STATUS_MEDIA_WRITE_PROTECTED: NTSTATUS = nt(0xC000_00A2);
 const STATUS_OBJECT_NAME_INVALID: NTSTATUS = nt(0xC000_0033);
 const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = nt(0xC000_0034);
 const STATUS_OBJECT_NAME_COLLISION: NTSTATUS = nt(0xC000_0035);
@@ -86,20 +87,34 @@ pub struct Handle {
 
 pub struct Adapter {
     fs: Arc<Fs>,
+    /// 这个挂载的根对应文件系统里的哪个目录。
+    root: Ino,
+    /// 只读挂载：所有会改动内容的操作都拒绝。
+    read_only: bool,
     ctx: Ctx,
     sd: SecurityDescriptor,
 }
 
 impl Adapter {
-    fn new(fs: Arc<Fs>) -> Result<Self, String> {
+    fn new(fs: Arc<Fs>, root: Ino, read_only: bool) -> Result<Self, String> {
         // 所有者和组是管理员，系统、管理员和所有人都完全访问。
         let sddl = U16CString::from_str("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)")
             .map_err(|e| e.to_string())?;
         Ok(Self {
             fs,
+            root,
+            read_only,
             ctx: Ctx::root(),
             sd: SecurityDescriptor::from_wstr(&sddl)?,
         })
+    }
+
+    fn writable(&self) -> Result<(), NTSTATUS> {
+        if self.read_only {
+            Err(STATUS_MEDIA_WRITE_PROTECTED)
+        } else {
+            Ok(())
+        }
     }
 
     fn parts(name: &U16CStr) -> Result<Vec<String>, NTSTATUS> {
@@ -112,7 +127,7 @@ impl Adapter {
 
     /// 沿路径走到最后一级的上一级；中间缺了或不是目录是“路径不存在”。
     fn walk_dirs(&self, dirs: &[String]) -> Result<Attr, NTSTATUS> {
-        let mut cur = self.fs.getattr(ROOT).map_err(status)?;
+        let mut cur = self.fs.getattr(self.root).map_err(status)?;
         for p in dirs {
             cur = match self.fs.lookup(&self.ctx, cur.ino, p) {
                 Ok(a) if a.kind == Kind::Dir => a,
@@ -128,7 +143,7 @@ impl Adapter {
     fn resolve(&self, name: &U16CStr) -> Result<Attr, NTSTATUS> {
         let parts = Self::parts(name)?;
         let Some((leaf, dirs)) = parts.split_last() else {
-            return self.fs.getattr(ROOT).map_err(status);
+            return self.fs.getattr(self.root).map_err(status);
         };
         let parent = self.walk_dirs(dirs)?;
         self.fs.lookup(&self.ctx, parent.ino, leaf).map_err(status)
@@ -214,6 +229,7 @@ impl FileSystemInterface for Adapter {
         create_file_info: CreateFileInfo,
         _security_descriptor: SecurityDescriptor,
     ) -> Result<(Self::FileContext, FileInfo), NTSTATUS> {
+        self.writable()?;
         let (parent, leaf) = self.resolve_parent(file_name)?;
         let a = if create_file_info
             .create_options
@@ -251,6 +267,7 @@ impl FileSystemInterface for Adapter {
         _replace_file_attributes: bool,
         _allocation_size: u64,
     ) -> Result<FileInfo, NTSTATUS> {
+        self.writable()?;
         self.truncate(&file_context, 0)?;
         Ok(info(&self.attr(&file_context)?))
     }
@@ -307,6 +324,7 @@ impl FileSystemInterface for Adapter {
         buffer: &[u8],
         mode: WriteMode,
     ) -> Result<(usize, FileInfo), NTSTATUS> {
+        self.writable()?;
         let a = self.attr(&file_context)?;
         let (offset, data) = match mode {
             WriteMode::Normal { offset } => (offset, buffer),
@@ -352,6 +370,7 @@ impl FileSystemInterface for Adapter {
             ..SetAttr::default()
         };
         if set.atime.is_some() || set.mtime.is_some() {
+            self.writable()?;
             self.fs
                 .setattr(&self.ctx, file_context.ino, &set)
                 .map_err(status)?;
@@ -365,6 +384,7 @@ impl FileSystemInterface for Adapter {
         new_size: u64,
         set_allocation_size: bool,
     ) -> Result<FileInfo, NTSTATUS> {
+        self.writable()?;
         let a = self.attr(&file_context)?;
         // 预分配大小没有意义；但分配大小比文件小意味着截断。
         if !set_allocation_size || new_size < a.length {
@@ -378,6 +398,7 @@ impl FileSystemInterface for Adapter {
         file_context: Self::FileContext,
         _file_name: &U16CStr,
     ) -> Result<(), NTSTATUS> {
+        self.writable()?;
         if file_context.dir
             && !self
                 .fs
@@ -397,6 +418,7 @@ impl FileSystemInterface for Adapter {
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> Result<(), NTSTATUS> {
+        self.writable()?;
         let (sp, sn) = self.resolve_parent(file_name)?;
         let (dp, dn) = self.resolve_parent(new_file_name)?;
         let flags = RenameFlags {
@@ -437,7 +459,7 @@ impl FileSystemInterface for Adapter {
             None => None,
         };
         let mut after: Option<String> = None;
-        let is_root = file_context.ino == ROOT;
+        let is_root = file_context.ino == self.root;
         // 非根目录先给出 "." 和 ".."。
         let mut next_dot = if is_root { 2 } else { 0 };
         match marker.as_deref() {
@@ -496,9 +518,21 @@ impl Mounted {
     }
 }
 
+/// 挂载选项。
+#[derive(Clone, Default)]
+pub struct MountOptions {
+    /// 挂载文件系统里的哪个目录（inode 号）；0 表示整个文件系统。
+    pub root: Ino,
+    pub read_only: bool,
+}
+
 /// 把文件系统挂到 `mountpoint`（盘符如 `Z:` 或一个目录）；`None` 用最后一个可用的盘符。
-/// 先要调用一次 [`init`]，没装 WinFsp 时它会报错。
-pub fn mount(fs: Arc<Fs>, mountpoint: Option<&str>) -> Result<Mounted, String> {
+/// 先要调用一次 [`init`]，没装 WinFsp 时它会报错。同一个进程里可以挂多个。
+pub fn mount(
+    fs: Arc<Fs>,
+    mountpoint: Option<&str>,
+    opts: &MountOptions,
+) -> Result<Mounted, String> {
     let mut vp = VolumeParams::default();
     vp.set_sector_size(4096)
         .set_sectors_per_allocation_unit(1)
@@ -509,6 +543,7 @@ pub fn mount(fs: Arc<Fs>, mountpoint: Option<&str>) -> Result<Mounted, String> {
         .set_unicode_on_disk(true)
         .set_persistent_acls(true)
         .set_post_cleanup_when_modified_only(true)
+        .set_read_only_volume(opts.read_only)
         .set_volume_serial_number(0x4653_0001);
     let name = U16CString::from_str("FileStore").map_err(|e| e.to_string())?;
     let _ = vp.set_file_system_name(&name);
@@ -520,8 +555,9 @@ pub fn mount(fs: Arc<Fs>, mountpoint: Option<&str>) -> Result<Mounted, String> {
         volume_params: vp,
         ..Params::default()
     };
-    let adapter = Adapter::new(fs)?;
+    let root = if opts.root == 0 { ROOT } else { opts.root };
+    let adapter = Adapter::new(fs, root, opts.read_only)?;
     FileSystem::start(params, mp.as_deref(), adapter)
         .map(Mounted)
-        .map_err(|s| format!("挂载失败，状态 {s:#010x}（是否已安装 WinFsp？）"))
+        .map_err(|s| format!("挂载失败，状态 {s:#010x}（是否已安装 WinFsp？盘符是否已被占用？）"))
 }

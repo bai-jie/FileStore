@@ -1,11 +1,14 @@
-//! 常驻进程里的挂载：可以同时有多个，把文件系统（或其中一个子目录）挂到不同的目录，
-//! 共用同一个文件系统对象。挂载列表以系统里实际的挂载状态为准：用户在外面卸载了，
-//! 下次查看时它就从列表里消失。
+//! 常驻进程里的挂载：可以同时有多个，把文件系统（或其中一个子目录）挂到不同的目录
+//! （Windows 上是盘符），共用同一个文件系统对象。挂载列表以系统里实际的挂载状态为准：
+//! 用户在外面卸载了，下次查看时它就从列表里消失。
+//!
+//! 各平台的差别都在下面的 `sys` 模块里：Linux 和 macOS 用 FUSE，Windows 用 WinFsp。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use filestore_core::naming::Fs;
+use filestore_core::naming::path::resolve;
+use filestore_core::naming::{Ctx, Fs, Kind};
 
 pub struct Info {
     pub mountpoint: PathBuf,
@@ -13,20 +16,23 @@ pub struct Info {
     pub read_only: bool,
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 struct Entry {
     info: Info,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    handle: filestore_fuse::Mounted,
+    handle: sys::Handle,
+    since: std::time::Instant,
 }
 
 pub struct Mounts {
-    #[allow(dead_code)]
     fs: Arc<Fs>,
     list: Mutex<Vec<Entry>>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// 挂载点的规范写法：Linux 和 macOS 是绝对路径，Windows 的盘符写成 `Z:`。
+/// 命令行和常驻进程的当前目录不同，所以发请求之前要先规范化。
+pub fn normalize(p: &Path) -> Result<PathBuf, String> {
+    sys::normalize(p)
+}
+
 impl Mounts {
     pub fn new(fs: Arc<Fs>) -> Self {
         Self {
@@ -37,7 +43,10 @@ impl Mounts {
 
     /// 去掉已经被外部卸载的挂载。
     fn prune(list: &mut Vec<Entry>) {
-        list.retain(|e| filestore_fuse::is_mounted(&e.info.mountpoint));
+        // 刚挂上的几秒内不判断：有的系统挂载点要过一会儿才在系统里显示出来。
+        list.retain(|e| {
+            e.since.elapsed() < std::time::Duration::from_secs(3) || sys::alive(&e.info.mountpoint)
+        });
     }
 
     pub fn mount(
@@ -47,14 +56,11 @@ impl Mounts {
         read_only: bool,
         allow_other: bool,
     ) -> Result<(), String> {
-        let mountpoint = std::path::absolute(mountpoint).map_err(|e| e.to_string())?;
-        match std::fs::metadata(&mountpoint) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => return Err(format!("{} 不是目录", mountpoint.display())),
-            Err(e) => return Err(format!("挂载点 {}：{e}", mountpoint.display())),
+        if !sys::SUPPORTED {
+            return Err(sys::UNSUPPORTED.into());
         }
-        use filestore_core::naming::path::resolve;
-        use filestore_core::naming::{Ctx, Kind};
+        let mountpoint = sys::normalize(mountpoint)?;
+        sys::check_mountpoint(&mountpoint)?;
         let ino = resolve(&self.fs, &Ctx::root(), subtree)?;
         if self.fs.getattr(ino).map_err(|e| e.to_string())?.kind != Kind::Dir {
             return Err(format!("{subtree} 不是目录"));
@@ -64,17 +70,7 @@ impl Mounts {
         if list.iter().any(|e| e.info.mountpoint == mountpoint) {
             return Err(format!("{} 已经挂载了", mountpoint.display()));
         }
-        let opts = filestore_fuse::MountOptions {
-            allow_other,
-            read_only,
-            root: ino,
-        };
-        let handle = filestore_fuse::spawn(self.fs.clone(), &mountpoint, &opts).map_err(|e| {
-            format!(
-                "挂载 {} 失败：{e}（需要安装 FUSE：Linux 的 fuse3，macOS 的 macFUSE）",
-                mountpoint.display()
-            )
-        })?;
+        let handle = sys::mount(&self.fs, &mountpoint, ino, read_only, allow_other)?;
         list.push(Entry {
             info: Info {
                 mountpoint,
@@ -82,18 +78,19 @@ impl Mounts {
                 read_only,
             },
             handle,
+            since: std::time::Instant::now(),
         });
         Ok(())
     }
 
     pub fn umount(&self, mountpoint: &Path) -> Result<(), String> {
-        let mountpoint = std::path::absolute(mountpoint).map_err(|e| e.to_string())?;
+        let mountpoint = sys::normalize(mountpoint)?;
         let mut list = self.list.lock().unwrap();
         Self::prune(&mut list);
         let Some(i) = list.iter().position(|e| e.info.mountpoint == mountpoint) else {
             return Err(format!("{} 不是这个服务挂载的", mountpoint.display()));
         };
-        list[i].handle.unmount().map_err(|e| {
+        sys::unmount(&mut list[i].handle).map_err(|e| {
             format!(
                 "卸载 {} 失败：{e}（可能有程序正在使用它，关掉后再试）",
                 mountpoint.display()
@@ -120,7 +117,7 @@ impl Mounts {
         let mut list = self.list.lock().unwrap();
         let mut failed = Vec::new();
         for mut e in list.drain(..) {
-            if let Err(err) = e.handle.unmount() {
+            if let Err(err) = sys::unmount(&mut e.handle) {
                 failed.push(format!("{}：{err}", e.info.mountpoint.display()));
             }
         }
@@ -128,25 +125,161 @@ impl Mounts {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-impl Mounts {
-    pub fn new(fs: Arc<Fs>) -> Self {
-        Self {
-            fs,
-            list: Mutex::new(Vec::new()),
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod sys {
+    use super::*;
+
+    pub const SUPPORTED: bool = true;
+    pub const UNSUPPORTED: &str = "";
+    pub type Handle = filestore_fuse::Mounted;
+
+    pub fn normalize(p: &Path) -> Result<PathBuf, String> {
+        std::path::absolute(p).map_err(|e| e.to_string())
+    }
+
+    pub fn check_mountpoint(p: &Path) -> Result<(), String> {
+        match std::fs::metadata(p) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(format!("{} 不是目录", p.display())),
+            Err(e) => return Err(format!("挂载点 {}：{e}", p.display())),
+        }
+        // 挂在有内容的目录上，里面原来的东西会被盖住，看起来像丢了。
+        match std::fs::read_dir(p) {
+            Ok(mut d) => {
+                if d.next().is_some() {
+                    Err(format!("{} 不是空目录", p.display()))
+                } else {
+                    Ok(())
+                }
+            }
+            Err(e) => Err(format!("挂载点 {}：{e}", p.display())),
         }
     }
-    pub fn mount(&self, _: &Path, _: &str, _: bool, _: bool) -> Result<(), String> {
-        Err("这个系统上的挂载还不能由运行中的服务管理；请用 mount 命令前台运行，或用 WebDAV".into())
+
+    pub fn alive(p: &Path) -> bool {
+        filestore_fuse::is_mounted(p)
     }
-    pub fn umount(&self, _: &Path) -> Result<(), String> {
-        Err("这个系统上还没有可管理的挂载".into())
+
+    pub fn mount(
+        fs: &Arc<Fs>,
+        p: &Path,
+        root: u64,
+        read_only: bool,
+        allow_other: bool,
+    ) -> Result<Handle, String> {
+        let opts = filestore_fuse::MountOptions {
+            allow_other,
+            read_only,
+            root,
+        };
+        filestore_fuse::spawn(fs.clone(), p, &opts).map_err(|e| {
+            format!(
+                "挂载 {} 失败：{e}（需要安装 FUSE：Linux 的 fuse3，macOS 的 macFUSE）",
+                p.display()
+            )
+        })
     }
-    pub fn list(&self) -> Vec<Info> {
-        let _ = &self.list;
-        Vec::new()
+
+    pub fn unmount(h: &mut Handle) -> Result<(), String> {
+        h.unmount().map_err(|e| e.to_string())
     }
-    pub fn unmount_all(&self) -> Vec<String> {
-        Vec::new()
+}
+
+#[cfg(all(windows, feature = "winfsp"))]
+mod sys {
+    use super::*;
+
+    pub const SUPPORTED: bool = true;
+    pub const UNSUPPORTED: &str = "";
+    pub struct Handle(Option<filestore_winfsp::Mounted>);
+
+    fn drive(p: &Path) -> Option<String> {
+        let s = p.to_str()?.trim_end_matches(['\\', '/']);
+        let b = s.as_bytes();
+        (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| s.to_ascii_uppercase())
+    }
+
+    /// 盘符写成 `Z:`；目录写成绝对路径。
+    pub fn normalize(p: &Path) -> Result<PathBuf, String> {
+        match drive(p) {
+            Some(d) => Ok(PathBuf::from(d)),
+            None => std::path::absolute(p).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn root_of(p: &Path) -> PathBuf {
+        match drive(p) {
+            Some(d) => PathBuf::from(format!("{d}\\")),
+            None => p.to_path_buf(),
+        }
+    }
+
+    /// WinFsp 的挂载点是一个还不存在的盘符或目录。
+    pub fn check_mountpoint(p: &Path) -> Result<(), String> {
+        if root_of(p).exists() {
+            return Err(match drive(p) {
+                Some(d) => format!("盘符 {d} 已被占用，请换一个"),
+                None => format!(
+                    "{} 已经存在；Windows 上挂载到目录要求它还不存在",
+                    p.display()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn alive(p: &Path) -> bool {
+        root_of(p).exists()
+    }
+
+    pub fn mount(
+        fs: &Arc<Fs>,
+        p: &Path,
+        root: u64,
+        read_only: bool,
+        _allow_other: bool,
+    ) -> Result<Handle, String> {
+        use std::sync::OnceLock;
+        static INIT: OnceLock<Result<(), String>> = OnceLock::new();
+        INIT.get_or_init(|| filestore_winfsp::init().map_err(|e| format!("{e}；请先安装 WinFsp")))
+            .clone()?;
+        let opts = filestore_winfsp::MountOptions { root, read_only };
+        filestore_winfsp::mount(fs.clone(), p.to_str(), &opts).map(|m| Handle(Some(m)))
+    }
+
+    pub fn unmount(h: &mut Handle) -> Result<(), String> {
+        if let Some(m) = h.0.take() {
+            m.stop();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "winfsp")
+)))]
+mod sys {
+    use super::*;
+
+    pub const SUPPORTED: bool = false;
+    pub const UNSUPPORTED: &str = "这个版本不带挂载；请用 WebDAV（/dav/）。Windows 上要挂载需要安装 WinFsp 并使用带 winfsp 特性的版本";
+    pub struct Handle;
+
+    pub fn normalize(p: &Path) -> Result<PathBuf, String> {
+        Ok(p.to_path_buf())
+    }
+    pub fn check_mountpoint(_: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn alive(_: &Path) -> bool {
+        false
+    }
+    pub fn mount(_: &Arc<Fs>, _: &Path, _: u64, _: bool, _: bool) -> Result<Handle, String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub fn unmount(_: &mut Handle) -> Result<(), String> {
+        Ok(())
     }
 }

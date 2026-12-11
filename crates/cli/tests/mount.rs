@@ -326,8 +326,16 @@ fn one_running_service_hosts_several_mounts_at_once() {
             .unwrap()
             .success()
     );
-    let listed = out(&run(&["mounts"]));
-    assert_eq!(listed.lines().count(), 1, "{listed}");
+    // 刚挂上的几秒内不判断挂载是否还在，所以等一会儿再看。
+    let start = Instant::now();
+    loop {
+        let listed = out(&run(&["mounts"]));
+        if listed.lines().count() == 1 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{listed}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
 
     // 正常退出时卸载剩下的，数据都在。
     assert!(

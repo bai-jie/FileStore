@@ -634,11 +634,7 @@ fn running_daemon(db: &std::path::Path) -> Result<Option<remote::Endpoint>, Fail
 /// 把文件或 blob 命令转给运行中的常驻进程执行。
 fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Failure> {
     // 挂载点要换成绝对路径：常驻进程的当前目录和这里不一样。
-    let abs = |p: &PathBuf| {
-        std::path::absolute(p)
-            .map(|x| x.display().to_string())
-            .map_err(|e| e.to_string())
-    };
+    let abs = |p: &PathBuf| mounts::normalize(p).map(|x| x.display().to_string());
     let args: Vec<String> = match command {
         Command::Mount {
             mountpoint,
@@ -963,25 +959,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Mount { .. } => {
             return Err("这个版本不带挂载；用 serve 启动后，在系统里连接 WebDAV 地址（/dav/）。Windows 上要挂载需要安装 WinFsp 并使用带 winfsp 特性的版本".into());
         }
-        #[cfg(all(windows, feature = "winfsp"))]
-        Command::Mount {
-            mountpoint, web, ..
-        } => {
-            filestore_winfsp::init().map_err(|e| format!("{e}；请先安装 WinFsp"))?;
-            let daemon = start_daemon(open_all(&cli.db, Need::Data)?, web.as_deref())?;
-            // 挂载点写盘符（如 Z:）或一个不存在的目录。
-            let mounted = filestore_winfsp::mount(daemon.fs.clone(), mountpoint.to_str())?;
-            let (tx, rx) = std::sync::mpsc::channel();
-            ctrlc::set_handler(move || {
-                let _ = tx.send(());
-            })
-            .map_err(|e| e.to_string())?;
-            println!("已挂载，Ctrl-C 卸载");
-            let _ = rx.recv();
-            mounted.stop();
-            daemon.stop();
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            all(windows, feature = "winfsp")
+        ))]
         Command::Mount {
             mountpoint,
             allow_other,
