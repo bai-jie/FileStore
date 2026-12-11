@@ -328,10 +328,16 @@ fn backup_and_restore_round_trip() {
     ok(&db, &["file", "put", "/a.txt"], Some(b"hello backup"));
 
     let bak = dir.path().join("fs.bak");
-    ok(&db, &["fs", "backup", bak.to_str().unwrap()], None);
+    let msg = ok(&db, &["metadata", "backup", bak.to_str().unwrap()], None);
+    assert!(msg.contains("不含文件内容"), "{msg}");
+    assert!(ok(&db, &["metadata", "verify"], None).contains("完整"));
+    assert_eq!(
+        ok(&db, &["metadata", "path"], None).trim(),
+        db.to_str().unwrap()
+    );
     // 不覆盖已有的备份。
     assert!(
-        !run(&db, &["fs", "backup", bak.to_str().unwrap()], None)
+        !run(&db, &["metadata", "backup", bak.to_str().unwrap()], None)
             .status
             .success()
     );
@@ -339,7 +345,11 @@ fn backup_and_restore_round_trip() {
     ok(&db, &["file", "put", "/b.txt"], Some(b"later"));
 
     let restored = dir.path().join("restored.db");
-    ok(&restored, &["fs", "restore", bak.to_str().unwrap()], None);
+    ok(
+        &restored,
+        &["metadata", "restore", bak.to_str().unwrap()],
+        None,
+    );
     assert_eq!(
         ok(&restored, &["file", "cat", "/a.txt"], None),
         "hello backup"
@@ -351,17 +361,25 @@ fn backup_and_restore_round_trip() {
     );
     // 目标已存在时拒绝恢复；不是元数据库的文件拒绝恢复。
     assert!(
-        !run(&restored, &["fs", "restore", bak.to_str().unwrap()], None)
-            .status
-            .success()
+        !run(
+            &restored,
+            &["metadata", "restore", bak.to_str().unwrap()],
+            None
+        )
+        .status
+        .success()
     );
     let junk = dir.path().join("junk");
     std::fs::write(&junk, b"not a database at all, just text").unwrap();
     let other = dir.path().join("other.db");
     assert!(
-        !run(&other, &["fs", "restore", junk.to_str().unwrap()], None)
-            .status
-            .success()
+        !run(
+            &other,
+            &["metadata", "restore", junk.to_str().unwrap()],
+            None
+        )
+        .status
+        .success()
     );
     assert!(!other.exists());
 }

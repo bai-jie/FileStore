@@ -38,6 +38,9 @@ enum Command {
     /// 存储位置
     #[command(subcommand)]
     Location(LocationCommand),
+    /// 元数据库：路径、备份、恢复、检查
+    #[command(subcommand)]
+    Metadata(MetadataCommand),
     /// blob（字节串）
     #[command(subcommand)]
     Blob(BlobCommand),
@@ -76,10 +79,6 @@ enum FsCommand {
     },
     /// 查看文件系统信息
     Info,
-    /// 把元数据库的一致快照备份到一个新文件（可以在使用中进行）
-    Backup { dest: PathBuf },
-    /// 从备份恢复：校验备份后写成 --db 指定的新元数据库（该路径不能已存在）
-    Restore { source: PathBuf },
     /// 查看或设置放置策略（不带任何选项时显示当前策略）
     Policy {
         #[arg(long)]
@@ -97,6 +96,20 @@ enum FsCommand {
         #[arg(long)]
         spread: Option<String>,
     },
+}
+
+/// 元数据库：记录文件名、目录结构和文件在哪些存储位置。只有它，没有文件内容。
+#[derive(Subcommand)]
+enum MetadataCommand {
+    /// 显示当前使用的元数据库文件路径
+    Path,
+    /// 把元数据库的一致快照备份到一个新文件（可以在使用中进行）。只备份元数据，不含文件内容
+    Backup { dest: PathBuf },
+    /// 从元数据库备份恢复：校验后写成 --db 指定的新元数据库（该路径不能已存在）。
+    /// 文件内容在存储位置里，不受影响
+    Restore { source: PathBuf },
+    /// 检查一个元数据库文件是否完整（默认检查当前的）
+    Verify { file: Option<PathBuf> },
 }
 
 #[derive(Subcommand)]
@@ -243,7 +256,7 @@ impl Daemon {
 fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
     use filestore_core::maintenance::Event;
     eprintln!(
-        "元数据库：{}（记录文件名、目录和文件在哪些存储位置，请定期备份：fs backup）",
+        "元数据库：{}（记录文件名、目录和文件在哪些存储位置，请定期备份：filestore metadata backup）",
         o.db_path.display()
     );
     let fs = Arc::new(
@@ -498,12 +511,32 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 locations::set_intent(&meta, &name, i).map_err(|e| e.to_string())?;
             }
         }
-        Command::Fs(FsCommand::Backup { dest }) => {
+        Command::Metadata(MetadataCommand::Path) => {
+            let path = cli
+                .db
+                .as_ref()
+                .ok_or("没有可用的默认位置，请用 --db 指定")?;
+            println!("{}", path.display());
+        }
+        Command::Metadata(MetadataCommand::Verify { file }) => {
+            let path = file
+                .or_else(|| cli.db.clone())
+                .ok_or("请指定要检查的文件，或用 --db 指定元数据库")?;
+            if !path.exists() {
+                return Err(format!("{} 不存在", path.display()));
+            }
+            Meta::verify(&path).map_err(|e| format!("{}：{e}", path.display()))?;
+            println!("{} 完整", path.display());
+        }
+        Command::Metadata(MetadataCommand::Backup { dest }) => {
             let meta = open_meta(&cli.db, true)?;
             meta.backup_to(&dest).map_err(|e| e.to_string())?;
-            println!("已备份到 {}", dest.display());
+            println!(
+                "已把元数据库备份到 {}（只有文件名、目录和位置记录，不含文件内容）",
+                dest.display()
+            );
         }
-        Command::Fs(FsCommand::Restore { source }) => {
+        Command::Metadata(MetadataCommand::Restore { source }) => {
             let target = cli
                 .db
                 .as_ref()
