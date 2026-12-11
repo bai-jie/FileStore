@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 mod files;
+mod mounts;
 mod remote;
 
 use clap::{Parser, Subcommand};
@@ -59,7 +60,17 @@ enum Command {
         /// 同时提供网页界面，监听这个地址（例如 127.0.0.1:8080）
         #[arg(long)]
         web: Option<String>,
+        /// 只挂载文件系统里的这个目录，它在挂载点上就是根目录
+        #[arg(long, default_value = "/")]
+        subtree: String,
+        /// 只读挂载
+        #[arg(long)]
+        read_only: bool,
     },
+    /// 卸载运行中的 serve 或 mount 挂载的目录
+    Umount { mountpoint: PathBuf },
+    /// 列出运行中的 serve 或 mount 当前的挂载
+    Mounts,
     /// 不挂载，只运行后台维护和网页界面，Ctrl-C 退出
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -320,6 +331,7 @@ fn modifies_files(c: &Command) -> bool {
 struct Daemon {
     _lock: DaemonLock,
     listener: remote::Listener,
+    mounts: Arc<mounts::Mounts>,
     fs: Arc<filestore_core::naming::Fs>,
     maintainer: filestore_core::maintenance::Maintainer,
     web: Option<filestore_web::Server>,
@@ -328,6 +340,9 @@ struct Daemon {
 impl Daemon {
     fn stop(self) {
         self.listener.stop();
+        for f in self.mounts.unmount_all() {
+            eprintln!("没能卸载 {f}");
+        }
         if let Some(w) = self.web {
             w.stop();
         }
@@ -348,8 +363,9 @@ fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
             .map_err(|e| e.to_string())?,
     );
     // 命令行在发现常驻进程时，把文件和 blob 命令转给它执行。
+    let mounts = Arc::new(mounts::Mounts::new(fs.clone()));
     let handler: Arc<remote::Handler> = {
-        let (fs, layer) = (fs.clone(), o.layer.clone());
+        let (fs, layer, mounts) = (fs.clone(), o.layer.clone(), mounts.clone());
         Arc::new(
             move |args: Vec<String>, stdin: &mut dyn Read, out: &mut dyn Write| {
                 let cli = Cli::try_parse_from(std::iter::once("filestore".to_string()).chain(args))
@@ -370,6 +386,41 @@ fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
                             _ => {}
                         }
                         blob(&layer, cmd, &mut io)
+                    }
+                    Command::Mount {
+                        mountpoint,
+                        allow_other,
+                        web,
+                        subtree,
+                        read_only,
+                    } => {
+                        if web.is_some() {
+                            return Err("服务已经在运行，网页界面请用它自己的地址".into());
+                        }
+                        mounts.mount(&mountpoint, &subtree, read_only, allow_other)?;
+                        files::outln!(io, "已挂载 {}", mountpoint.display());
+                        Ok(())
+                    }
+                    Command::Umount { mountpoint } => {
+                        mounts.umount(&mountpoint)?;
+                        files::outln!(io, "已卸载 {}", mountpoint.display());
+                        Ok(())
+                    }
+                    Command::Mounts => {
+                        let list = mounts.list();
+                        if list.is_empty() {
+                            files::outln!(io, "没有挂载");
+                        }
+                        for m in list {
+                            files::outln!(
+                                io,
+                                "{}  文件系统的 {}{}",
+                                m.mountpoint.display(),
+                                m.subtree,
+                                if m.read_only { "  只读" } else { "" }
+                            );
+                        }
+                        Ok(())
                     }
                     _ => Err("这条命令不能转给运行中的服务".into()),
                 }
@@ -431,6 +482,7 @@ fn start_daemon(o: Opened, web: Option<&str>) -> Result<Daemon, Failure> {
     Ok(Daemon {
         _lock: lock,
         listener,
+        mounts,
         fs,
         maintainer,
         web,
@@ -581,7 +633,38 @@ fn running_daemon(db: &std::path::Path) -> Result<Option<remote::Endpoint>, Fail
 
 /// 把文件或 blob 命令转给运行中的常驻进程执行。
 fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Failure> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // 挂载点要换成绝对路径：常驻进程的当前目录和这里不一样。
+    let abs = |p: &PathBuf| {
+        std::path::absolute(p)
+            .map(|x| x.display().to_string())
+            .map_err(|e| e.to_string())
+    };
+    let args: Vec<String> = match command {
+        Command::Mount {
+            mountpoint,
+            allow_other,
+            subtree,
+            read_only,
+            ..
+        } => {
+            let mut v = vec![
+                "mount".to_string(),
+                abs(mountpoint)?,
+                "--subtree".into(),
+                subtree.clone(),
+            ];
+            if *allow_other {
+                v.push("--allow-other".into());
+            }
+            if *read_only {
+                v.push("--read-only".into());
+            }
+            v
+        }
+        Command::Umount { mountpoint } => vec!["umount".to_string(), abs(mountpoint)?],
+        Command::Mounts => vec!["mounts".to_string()],
+        _ => std::env::args().skip(1).collect(),
+    };
     let open = |p: &PathBuf| std::fs::File::open(p).map_err(|x| format!("{}：{x}", p.display()));
     let mut local_file;
     let mut stdin_handle;
@@ -616,11 +699,23 @@ fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Failure> {
 }
 
 fn run(cli: Cli) -> Result<(), Failure> {
-    if matches!(cli.command, Command::File(_) | Command::Blob(_))
-        && let Some(db) = &cli.db
+    if matches!(
+        cli.command,
+        Command::File(_)
+            | Command::Blob(_)
+            | Command::Mount { .. }
+            | Command::Umount { .. }
+            | Command::Mounts
+    ) && let Some(db) = &cli.db
         && let Some(ep) = running_daemon(db)?
     {
+        if let Command::Mount { web: Some(_), .. } = &cli.command {
+            return Err("服务已经在运行，网页界面请用它自己的地址".into());
+        }
         return forward(&cli.command, &ep);
+    }
+    if matches!(cli.command, Command::Umount { .. } | Command::Mounts) {
+        return Err("没有运行中的 serve 或 mount".into());
     }
     let _guard = match &cli.db {
         Some(db) if modifies_files(&cli.command) => DaemonLock::hold_while_modifying(db)?,
@@ -891,25 +986,35 @@ fn run(cli: Cli) -> Result<(), Failure> {
             mountpoint,
             allow_other,
             web,
+            subtree,
+            read_only,
         } => {
             let daemon = start_daemon(open_all(&cli.db, Need::Data)?, web.as_deref())?;
-            let fs = daemon.fs.clone();
-            // Ctrl-C 和终止信号：请内核卸载，挂载调用随之返回，剩余数据在返回后刷出。
-            let target = mountpoint.clone();
+            if let Err(e) = daemon
+                .mounts
+                .mount(&mountpoint, &subtree, read_only, allow_other)
+            {
+                daemon.stop();
+                return Err(e);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
             ctrlc::set_handler(move || {
-                #[cfg(target_os = "linux")]
-                let mut cmd = std::process::Command::new("fusermount3");
-                #[cfg(target_os = "linux")]
-                cmd.arg("-u");
-                #[cfg(target_os = "macos")]
-                let mut cmd = std::process::Command::new("umount");
-                let _ = cmd.arg(&target).status();
+                let _ = tx.send(());
             })
             .map_err(|e| e.to_string())?;
-            let r = filestore_fuse::mount(fs, &mountpoint, allow_other).map_err(|e| e.to_string());
+            eprintln!("已挂载 {}，Ctrl-C 卸载", mountpoint.display());
+            // Ctrl-C，或者用户在外面把它卸载了，都结束。
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        if !daemon.mounts.list().is_empty() => {}
+                    _ => break,
+                }
+            }
             daemon.stop();
-            r?;
         }
+        // 上面已经处理：有常驻进程就转给它，没有就报错。
+        Command::Umount { .. } | Command::Mounts => unreachable!(),
         Command::File(cmd) => {
             // 只有读写文件内容的命令才需要存储位置；ls、stat、mkdir、rm 等只动元数据。
             let need = if matches!(
